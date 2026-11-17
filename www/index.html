@@ -106,7 +106,12 @@ body[data-layout="facing-rows"] #p0 .face { transform: rotate(180deg); }
 /* Let the halves run under the notch / Dynamic Island / home indicator while their content stays clear. */
 #p0 { padding-top: calc(12px + env(safe-area-inset-top, 0px)); }
 #p1 { padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
-body[data-layout$="-cols"] .half { padding-top: calc(12px + env(safe-area-inset-top, 0px)); padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
+/* Same padding above and below, so the digits stay centred when the two insets differ. */
+body[data-layout$="-cols"] .half { padding-block: calc(12px + max(env(safe-area-inset-top, 0px), env(safe-area-inset-bottom, 0px))); }
+/* Tall layouts have no side notch to avoid. iPhone Duo's closed screen reports its corner camera as an
+   84pt inset down the whole right edge; honouring it would push everything off-centre. Nothing here
+   reaches that corner, so centre on the full screen. */
+body[data-layout$="-rows"] .half, body[data-layout$="-rows"] .rail { padding-left: 16px; padding-right: 16px; }
 body[data-layout$="-cols"] #app { grid-template-rows: 1fr; grid-template-columns: 1fr auto 1fr; }
 body[data-layout$="-cols"] .rail { flex-direction: column; padding-inline: 8px; padding-block: max(12px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-bottom, 0px)); }
 body[data-layout$="-cols"] .rail .group { flex-direction: column; }

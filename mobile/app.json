@@ -9,7 +9,7 @@
     "backgroundColor": "#e7d8bb",
     "ios": {
       "bundleIdentifier": "app.taikyoku.clock",
-      "buildNumber": "1",
+      "buildNumber": "2",
       "supportsTablet": true,
       "requireFullScreen": false,
       "config": {
@@ -31,6 +31,9 @@
       "blockedPermissions": [
         "android.permission.RECORD_AUDIO",
         "android.permission.SYSTEM_ALERT_WINDOW"
+      ],
+      "permissions": [
+        "android.permission.MODIFY_AUDIO_SETTINGS"
       ]
     },
     "plugins": [
@@ -58,6 +61,12 @@
         }
       ],
       "expo-asset"
-    ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "b33e8a83-1b57-40b2-895b-83204c1836a7"
+      }
+    },
+    "owner": "bhardwajsvmit"
   }
 }

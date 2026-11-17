@@ -24,10 +24,6 @@ npx eas-cli@latest login
 ```
 
 ```bash
-npx eas-cli@latest init
-```
-
-```bash
 npx eas-cli@latest build --platform all --profile production
 ```
 
@@ -49,15 +45,15 @@ Suggested text, which you should edit to suit:
 - **Subtitle (iOS, 30 characters):** Game clock for Go and chess
 - **Short description (Android, 80 characters):** Two-player game clock for Go, chess and shogi, with byo-yomi and spoken countdowns.
 - **Description:** Taikyoku Clock is a two-player clock for Go, chess, shogi and other board games. It supports Japanese and Canadian byo-yomi, Fischer increment, Bronstein, simple delay, sudden death and hourglass, plus multi-stage controls such as 90 minutes for 40 moves. Set a time handicap, undo a mistaken tap, and see how long each move took. Choose a spoken countdown, beeps or silence. The app works offline, with no account and no ads.
-- **Category:** Games (Board) or Utilities
+- **Category:** Utilities is the suggested choice, because this is a tool for playing board games rather than a game. Some regions add licensing rules for apps in the Games category.
 - **Age rating:** complete the questionnaires; the app has no objectionable content.
 
 You also need:
 
-- **Screenshots:** iPhone, iPad and Android phone. Check each store's current size list.
+- **Screenshots:** iPhone, iPad and Android phone. Check each store's current size list. Start-screen captures at Apple's largest sizes (iPhone 1320 × 2868, iPad 2064 × 2752) are in `store/screenshots/`. Apple needs at least one per device size and allows up to 10.
 - **Android feature graphic:** 1024 × 500.
 - **Support URL (Apple):** any page where players can reach you.
-- **Privacy policy URL (both stores):** host the text below at a public address.
+- **Privacy policy URL (both stores):** see section 5.
 
 ## 5. Privacy answers
 
@@ -68,13 +64,14 @@ The app has no accounts, analytics, ads or network code of its own. Its settings
 
 Recheck these answers if you later add analytics, crash reporting or ads.
 
-Draft privacy policy, to be reviewed by you before use:
+The privacy policy is in [PRIVACY.md](PRIVACY.md). Once it's pushed to `main`, use these public addresses:
 
-> Taikyoku Clock does not collect, store or share personal data. Your settings and presets are saved only on your device and are removed when you delete the app. The app needs no account and contains no ads or analytics. Questions: [your contact email].
+- **Privacy policy URL:** https://github.com/bhardwajsvmit/taikyoku-clock/blob/main/mobile/PRIVACY.md
+- **Support URL:** https://github.com/bhardwajsvmit/taikyoku-clock/issues
 
 ## 6. Test on real devices before submitting
 
-A simulator can't confirm these:
+Install the build from TestFlight on an iPhone, and use Play's internal testing track on Android. A simulator can't confirm these:
 
 - [ ] Haptics on an iPhone and on an Android phone
 - [ ] Spoken countdown and beeps with the iPhone's ring switch on silent
