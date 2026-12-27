@@ -10,6 +10,7 @@ A two-player game clock for Go, chess, shogi and other board games. It is writte
 - **Time systems:** Japanese byo-yomi, Canadian byo-yomi, Fischer increment, Bronstein, simple (US) delay, sudden death and hourglass.
 - **Multi-stage time controls:** for example 90 min for 40 moves, then +30 min, with +30 s per move. Add as many stages as you like. Each half shows the moves left until the next stage.
 - **Time handicap, undo and move times:** handicap gives one player extra main time. Undo takes back a mistaken tap. Each half shows how long the last move took.
+- **Saved game:** reloading the page brings back the game in progress, paused.
 - **Alerts:** a spoken countdown in the device's languages, beeps, or silent, plus haptics. The iOS app uses the Taptic Engine; iOS Safari has no vibration API.
 - **Themes:** kaya wood, cherry blossom, ocean, high contrast, light, dark, or match the device.
 - **Layouts:**
@@ -24,6 +25,7 @@ A two-player game clock for Go, chess, shogi and other board games. It is writte
 npm install
 npm run build          # dist/game-clock.html + www/
 npm test               # timing rules (needs Node 22.18 or later)
+npm run check:reload   # reloads the built page mid-game in Chromium (first time: npx playwright install chromium)
 ```
 
 ## Run on iPhone / iPad (needs a Mac with Xcode 16 or later)

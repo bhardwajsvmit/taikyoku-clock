@@ -2,7 +2,7 @@
 // Rendering, sound, storage and settings. The timing rules are in engine.ts.
 // Bundled with `node build.mjs` and inlined into a single HTML page.
 import { ClockEngine, nextStage, phaseLeft } from "./engine.ts";
-import type { Config, Mode, Side, Stage } from "./engine.ts";
+import type { Config, Mode, SavedGame, Side, Stage } from "./engine.ts";
 
 type AlertMethod = "off" | "beep" | "voice";
 type Theme = "auto" | "wood" | "sakura" | "ocean" | "contrast" | "light" | "dark";
@@ -152,6 +152,30 @@ function resetGame(): void {
   render();
 }
 
+// ---------- saved game (survives a reload, or iOS closing the app in the background) ----------
+const GAME_KEY = "tk.game";
+let savedAt = 0;
+let savedActive: Side | -1 = -1;
+
+/** Called on every render. While a clock runs it writes once a second and on each change of turn, unless forced. */
+function saveGame(force = false): void {
+  const now = Date.now();
+  if (!force && game.running && game.active === savedActive && Math.abs(now - savedAt) < 1000) return;
+  savedAt = now;
+  savedActive = game.active;
+  store.set(GAME_KEY, game.save());
+}
+
+/** Brings back the saved game, paused. A damaged save is ignored and a new game starts. */
+function restoreGame(): void {
+  try {
+    const saved = JSON.parse(localStorage.getItem(GAME_KEY) ?? "null") as SavedGame | null;
+    if (!saved || !Array.isArray(saved.cfg.stages)) return;
+    game.restore(saved, { ...BASE, ...saved.cfg });
+    cfg = game.cfg;
+  } catch { /* unreadable save */ }
+}
+
 // ---------- rendering ----------
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 const halves = [$("p0"), $("p1")] as const;
@@ -240,6 +264,7 @@ function render(): void {
   $("hint").textContent = someoneFlagged ? "Flag fell · reset for a new game"
     : game.active === -1 ? "Tap your side to start your opponent's clock"
     : game.running ? "Tap your side after you move" : "Paused";
+  saveGame();
 }
 
 // ---------- sound, speech, haptics, wake lock ----------
@@ -560,7 +585,11 @@ document.addEventListener("keydown", e => {
 document.addEventListener("visibilitychange", () => {
   // The app may have been suspended; catch the running clock up immediately on return.
   if (document.visibilityState === "visible" && game.running) { tick(); requestWake(); }
+  // iOS can close a backgrounded app without another event, so this is the last safe moment to save.
+  if (document.visibilityState === "hidden") saveLatest();
 });
+window.addEventListener("pagehide", saveLatest);
+function saveLatest(): void { tick(); saveGame(true); }
 
 window.addEventListener("resize", applyLayout);
 $("fLayout").addEventListener("change", () => {
@@ -572,4 +601,5 @@ $("fLayout").addEventListener("change", () => {
 
 applyTheme();
 applyLayout();
+restoreGame();
 render();
