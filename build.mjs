@@ -6,7 +6,15 @@ import { readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, rmSy
 import { build } from "esbuild";
 
 execSync("npx tsc -p tsconfig.json", { stdio: "inherit" });
-const js = readFileSync("build/clock.js", "utf8");
+const bundle = await build({
+  entryPoints: ["src/clock.ts"],
+  bundle: true,
+  format: "iife",
+  target: "es2020",
+  charset: "utf8",
+  write: false,
+});
+const js = bundle.outputFiles[0].text;
 const page = readFileSync("src/index.html", "utf8");
 
 // --- web: one file ---
