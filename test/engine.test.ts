@@ -200,3 +200,44 @@ describe("stages and handicap", () => {
     assert.equal(p1().main, 80_000);
   });
 });
+
+describe("saved games", () => {
+  /** What a reload does to a save: Infinity turns into null and every object is a copy. */
+  const viaJson = (game: ClockEngine) => JSON.parse(JSON.stringify(game.save()));
+
+  test("nothing is saved before the first tap", () => {
+    const { game } = setup({});
+    game.reset(game.cfg);
+    assert.equal(game.save(), null);
+  });
+
+  test("a restored game is paused, charges nothing for the gap, and plays on under its own settings", () => {
+    const a = setup({ mode: "japanese", mainSec: 5 });
+    a.move(17_000); a.move(1_000); a.wait(2_000); a.game.charge();
+    const b = setup({});
+    const saved = viaJson(a.game);
+    b.game.restore(saved, saved.cfg);
+    assert.equal(b.game.running, false);
+    assert.deepEqual(b.game.players, a.game.players);
+    b.wait(60_000);
+    b.game.charge();
+    assert.deepEqual(b.game.players, a.game.players);
+    b.game.togglePause(); a.move(500); b.move(500);
+    assert.deepEqual(b.game.players, a.game.players);
+    a.game.undo(); b.game.undo();
+    assert.deepEqual(b.game.players, a.game.players);
+    assert.equal(b.game.active, a.game.active);
+  });
+
+  test("a damaged save is refused and leaves the current game alone", () => {
+    const { game, move } = setup({});
+    move(1_000);
+    const before = viaJson(game);
+    const hourglass = { ...game.cfg, mode: "hourglass" as const };
+    for (const bad of [{ v: 2 }, { active: -1 }, { players: [{}, { main: null }] }, { undo: [{ active: 5, players: before.players }] }, { undo: null }]) {
+      assert.throws(() => game.restore({ ...viaJson(game), ...bad }, hourglass));
+      assert.deepEqual(viaJson(game), before);
+      assert.equal(game.running, true);
+    }
+  });
+});

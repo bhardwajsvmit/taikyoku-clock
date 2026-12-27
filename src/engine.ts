@@ -38,6 +38,9 @@ export interface Player {
 
 export interface Snapshot { players: [Player, Player]; active: Side | -1 }
 
+/** A game in progress as plain data, ready for JSON. */
+export interface SavedGame extends Snapshot { v: 1; cfg: Config; undo: Snapshot[] }
+
 /** Called while time is charged or a turn ends, so the interface can announce what happened. */
 export interface ClockEvents {
   overtime(): void; // main time ran out and byo-yomi began
@@ -59,6 +62,7 @@ export function nextStage(cfg: Config, p: Player): Stage | undefined {
   return cfg.mode === "hourglass" || p.overtime ? undefined : cfg.stages[p.stageIdx];
 }
 
+const isSide = (v: unknown): v is Side => v === 0 || v === 1;
 const other = (i: Side): Side => (i === 0 ? 1 : 0);
 
 export class ClockEngine {
@@ -140,6 +144,39 @@ export class ClockEngine {
     this.undoStack.length = 0;
   }
 
+  /** The game in progress, or null if none has started. Shares its objects with the engine, so store it right away. */
+  save(): SavedGame | null {
+    return this.active === -1 ? null : { v: 1, cfg: this.cfg, players: this.players, active: this.active, undo: this.undoStack };
+  }
+
+  /**
+   * Bring back a saved game, paused: time since the save is charged to nobody. `cfg` is the saved config
+   * with any missing fields filled in. Throws, leaving the current game as it was, if the save is damaged.
+   */
+  restore(saved: SavedGame, cfg: Config): void {
+    if (saved.v !== 1 || !isSide(saved.active)) throw new Error("bad saved game");
+    const revive = (s: Snapshot): [Player, Player] => [this.revivePlayer(cfg, 0, s.players[0]), this.revivePlayer(cfg, 1, s.players[1])];
+    const players = revive(saved);
+    const undos = saved.undo.map((s): Snapshot => {
+      if (!isSide(s.active)) throw new Error("bad saved undo");
+      return { players: revive(s), active: s.active };
+    });
+    this.reset(cfg);
+    [this.players[0], this.players[1]] = players;
+    this.active = saved.active;
+    this.undoStack.push(...undos);
+  }
+
+  /** Checks a saved player field by field. JSON has no Infinity, so lastSpoken comes back as null. */
+  private revivePlayer(cfg: Config, i: Side, saved: Player): Player {
+    const fresh = this.newPlayer(i, cfg);
+    const p: Player = { ...fresh, ...saved, lastSpoken: saved.lastSpoken ?? Infinity };
+    for (const k of Object.keys(fresh) as (keyof Player)[]) {
+      if (typeof p[k] !== typeof fresh[k]) throw new Error(`bad saved ${k}`);
+    }
+    return p;
+  }
+
   private hasFlag(): boolean { return this.players[0].flagged || this.players[1].flagged; }
 
   private start(i: Side): void {
@@ -154,21 +191,20 @@ export class ClockEngine {
     if (this.undoStack.length > 50) this.undoStack.shift();
   }
 
-  private newPlayer(i: Side): Player {
-    const cfg = this.cfg;
+  private newPlayer(i: Side, cfg = this.cfg): Player {
     const main = cfg.mainSec * 1000 + (cfg.hcOn && cfg.hcPlayer === i ? cfg.hcSec * 1000 : 0);
     const p: Player = { main, delay: 0, usedThisTurn: 0, overtime: false, periodsLeft: cfg.periods, period: cfg.periodSec * 1000,
       stonesLeft: cfg.stones, moves: 0, flagged: false, lastSpoken: Infinity, warned: false, turnMs: 0, lastMoveMs: -1, stageIdx: 0 };
-    if (main <= 0 && isByoyomi(cfg)) this.enterOvertime(p);
+    if (main <= 0 && isByoyomi(cfg)) this.enterOvertime(p, cfg);
     return p;
   }
 
-  private enterOvertime(p: Player): void {
+  private enterOvertime(p: Player, cfg = this.cfg): void {
     p.overtime = true;
     p.main = 0;
-    p.periodsLeft = this.cfg.periods;
-    p.stonesLeft = this.cfg.stones;
-    p.period = this.cfg.periodSec * 1000;
+    p.periodsLeft = cfg.periods;
+    p.stonesLeft = cfg.stones;
+    p.period = cfg.periodSec * 1000;
     p.lastSpoken = Infinity;
     p.warned = false;
   }

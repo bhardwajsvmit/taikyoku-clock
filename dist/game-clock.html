@@ -342,6 +342,7 @@ body[data-layout="facing-cols"] .face { max-width: 100cqh; }
   function nextStage(cfg2, p) {
     return cfg2.mode === "hourglass" || p.overtime ? void 0 : cfg2.stages[p.stageIdx];
   }
+  var isSide = (v) => v === 0 || v === 1;
   var other = (i) => i === 0 ? 1 : 0;
   var ClockEngine = class {
     // Wall-clock time, not performance.now(): iOS freezes the latter while the app is suspended, but a
@@ -415,6 +416,36 @@ body[data-layout="facing-cols"] .face { max-width: 100cqh; }
       this.players[1] = this.newPlayer(1);
       this.undoStack.length = 0;
     }
+    /** The game in progress, or null if none has started. Shares its objects with the engine, so store it right away. */
+    save() {
+      return this.active === -1 ? null : { v: 1, cfg: this.cfg, players: this.players, active: this.active, undo: this.undoStack };
+    }
+    /**
+     * Bring back a saved game, paused: time since the save is charged to nobody. `cfg` is the saved config
+     * with any missing fields filled in. Throws, leaving the current game as it was, if the save is damaged.
+     */
+    restore(saved, cfg2) {
+      if (saved.v !== 1 || !isSide(saved.active)) throw new Error("bad saved game");
+      const revive = (s) => [this.revivePlayer(cfg2, 0, s.players[0]), this.revivePlayer(cfg2, 1, s.players[1])];
+      const players2 = revive(saved);
+      const undos = saved.undo.map((s) => {
+        if (!isSide(s.active)) throw new Error("bad saved undo");
+        return { players: revive(s), active: s.active };
+      });
+      this.reset(cfg2);
+      [this.players[0], this.players[1]] = players2;
+      this.active = saved.active;
+      this.undoStack.push(...undos);
+    }
+    /** Checks a saved player field by field. JSON has no Infinity, so lastSpoken comes back as null. */
+    revivePlayer(cfg2, i, saved) {
+      const fresh = this.newPlayer(i, cfg2);
+      const p = { ...fresh, ...saved, lastSpoken: saved.lastSpoken ?? Infinity };
+      for (const k of Object.keys(fresh)) {
+        if (typeof p[k] !== typeof fresh[k]) throw new Error(`bad saved ${k}`);
+      }
+      return p;
+    }
     hasFlag() {
       return this.players[0].flagged || this.players[1].flagged;
     }
@@ -428,8 +459,7 @@ body[data-layout="facing-cols"] .face { max-width: 100cqh; }
       this.undoStack.push({ players: [{ ...this.players[0] }, { ...this.players[1] }], active: this.active });
       if (this.undoStack.length > 50) this.undoStack.shift();
     }
-    newPlayer(i) {
-      const cfg2 = this.cfg;
+    newPlayer(i, cfg2 = this.cfg) {
       const main = cfg2.mainSec * 1e3 + (cfg2.hcOn && cfg2.hcPlayer === i ? cfg2.hcSec * 1e3 : 0);
       const p = {
         main,
@@ -447,15 +477,15 @@ body[data-layout="facing-cols"] .face { max-width: 100cqh; }
         lastMoveMs: -1,
         stageIdx: 0
       };
-      if (main <= 0 && isByoyomi(cfg2)) this.enterOvertime(p);
+      if (main <= 0 && isByoyomi(cfg2)) this.enterOvertime(p, cfg2);
       return p;
     }
-    enterOvertime(p) {
+    enterOvertime(p, cfg2 = this.cfg) {
       p.overtime = true;
       p.main = 0;
-      p.periodsLeft = this.cfg.periods;
-      p.stonesLeft = this.cfg.stones;
-      p.period = this.cfg.periodSec * 1e3;
+      p.periodsLeft = cfg2.periods;
+      p.stonesLeft = cfg2.stones;
+      p.period = cfg2.periodSec * 1e3;
       p.lastSpoken = Infinity;
       p.warned = false;
     }
@@ -690,6 +720,25 @@ body[data-layout="facing-cols"] .face { max-width: 100cqh; }
     game.reset(cfg);
     render();
   }
+  var GAME_KEY = "tk.game";
+  var savedAt = 0;
+  var savedActive = -1;
+  function saveGame(force = false) {
+    const now = Date.now();
+    if (!force && game.running && game.active === savedActive && Math.abs(now - savedAt) < 1e3) return;
+    savedAt = now;
+    savedActive = game.active;
+    store.set(GAME_KEY, game.save());
+  }
+  function restoreGame() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(GAME_KEY) ?? "null");
+      if (!saved || !Array.isArray(saved.cfg.stages)) return;
+      game.restore(saved, { ...BASE, ...saved.cfg });
+      cfg = game.cfg;
+    } catch {
+    }
+  }
   var $ = (id) => document.getElementById(id);
   var halves = [$("p0"), $("p1")];
   var part = (h, k) => h.querySelector(`[data-k="${k}"]`);
@@ -781,6 +830,7 @@ body[data-layout="facing-cols"] .face { max-width: 100cqh; }
     play.setAttribute("aria-label", game.running ? "Pause" : "Start");
     $("btnUndo").disabled = undoStack.length === 0;
     $("hint").textContent = someoneFlagged ? "Flag fell · reset for a new game" : game.active === -1 ? "Tap your side to start your opponent's clock" : game.running ? "Tap your side after you move" : "Paused";
+    saveGame();
   }
   var audio = null;
   function unlockAudio() {
@@ -1162,7 +1212,13 @@ body[data-layout="facing-cols"] .face { max-width: 100cqh; }
       tick();
       requestWake();
     }
+    if (document.visibilityState === "hidden") saveLatest();
   });
+  window.addEventListener("pagehide", saveLatest);
+  function saveLatest() {
+    tick();
+    saveGame(true);
+  }
   window.addEventListener("resize", applyLayout);
   $("fLayout").addEventListener("change", () => {
     const prev = prefs.layout;
@@ -1172,6 +1228,7 @@ body[data-layout="facing-cols"] .face { max-width: 100cqh; }
   });
   applyTheme();
   applyLayout();
+  restoreGame();
   render();
 })();
 
