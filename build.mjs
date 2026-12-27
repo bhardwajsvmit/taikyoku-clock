@@ -11,7 +11,25 @@ const page = readFileSync("src/index.html", "utf8");
 
 // --- web: one file ---
 mkdirSync("dist", { recursive: true });
-writeFileSync("dist/game-clock.html", page.replace("/*__SCRIPT__*/", () => js));
+// src/index.html is a fragment: head elements up to </style>, then the body. Wrap it in a full document so the page
+// also works opened directly: without the viewport tag a phone lays it out 980px wide and shrinks it to fit.
+// Claude artifacts put their own <head> around the page; the HTML parser drops the repeated doctype/html/head/body
+// tags there, so the same file works in both places. The viewport matches the one Claude adds.
+const headEnd = page.indexOf("</style>\n") + "</style>\n".length;
+if (headEnd < "</style>\n".length) throw new Error("src/index.html: no </style> line to end the head at");
+const webHead = page.slice(0, headEnd);
+const webBody = page.slice(headEnd).trim().replace("/*__SCRIPT__*/", () => js);
+writeFileSync("dist/game-clock.html", `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+${webHead}</head>
+<body>
+${webBody}
+</body>
+</html>
+`);
 
 // --- iOS/iPadOS app ---
 rmSync("www", { recursive: true, force: true });
