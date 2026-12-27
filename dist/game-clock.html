@@ -333,39 +333,256 @@ body[data-layout="facing-cols"] .face { max-width: 100cqh; }
 
 <script>
 "use strict";
-// Taikyoku Clock — two-player game clock for Go, chess and other board games.
-// Compiled with `node build.mjs` and inlined into a single HTML page.
-// ---------- persistence ----------
-const store = {
+(() => {
+  // src/engine.ts
+  var isByoyomi = (cfg2) => cfg2.mode === "japanese" || cfg2.mode === "canadian";
+  function phaseLeft(p) {
+    return p.overtime ? p.period : p.main + p.delay;
+  }
+  function nextStage(cfg2, p) {
+    return cfg2.mode === "hourglass" || p.overtime ? void 0 : cfg2.stages[p.stageIdx];
+  }
+  var other = (i) => i === 0 ? 1 : 0;
+  var ClockEngine = class {
+    // Wall-clock time, not performance.now(): iOS freezes the latter while the app is suspended, but a
+    // game clock must keep running for the player on move.
+    constructor(cfg2, events, now = () => Date.now()) {
+      this.active = -1;
+      // whose clock is running (or paused on)
+      this.running = false;
+      this.undoStack = [];
+      this.lastTs = 0;
+      this.cfg = cfg2;
+      this.events = events;
+      this.now = now;
+      this.players = [this.newPlayer(0), this.newPlayer(1)];
+    }
+    /** Charge the player on move for all time since the last charge. */
+    charge() {
+      if (!this.running || this.active === -1) return;
+      const now = this.now();
+      const dt = now - this.lastTs;
+      this.lastTs = now;
+      this.consume(this.active, dt);
+    }
+    /** Side `i` taps the clock. The time up to the tap is charged first, so a tap after time is up loses. */
+    press(i) {
+      if (this.hasFlag()) return "ignored";
+      if (this.active === -1) {
+        this.start(other(i));
+        return "started";
+      }
+      if (!this.running || this.active !== i) return "ignored";
+      this.charge();
+      if (this.hasFlag()) return "flagged";
+      this.pushUndo();
+      this.endTurn(i);
+      this.active = other(i);
+      this.startTurn(this.active);
+      return "moved";
+    }
+    /** Start, pause or resume. Returns false if nothing changed or the flag fell on the way. */
+    togglePause() {
+      if (this.hasFlag()) return false;
+      if (this.active === -1) {
+        this.start(1);
+        return true;
+      }
+      if (this.running) {
+        this.charge();
+        if (this.hasFlag()) return false;
+        this.running = false;
+      } else {
+        this.lastTs = this.now();
+        this.running = true;
+      }
+      return true;
+    }
+    /** Give the turn back to the player who just pressed, with clocks as they were at that press. Leaves the clock paused. */
+    undo() {
+      const s = this.undoStack.pop();
+      if (!s) return false;
+      [this.players[0], this.players[1]] = s.players;
+      this.active = s.active;
+      this.running = false;
+      return true;
+    }
+    reset(cfg2) {
+      this.cfg = cfg2;
+      this.running = false;
+      this.active = -1;
+      this.players[0] = this.newPlayer(0);
+      this.players[1] = this.newPlayer(1);
+      this.undoStack.length = 0;
+    }
+    hasFlag() {
+      return this.players[0].flagged || this.players[1].flagged;
+    }
+    start(i) {
+      this.active = i;
+      this.startTurn(i);
+      this.lastTs = this.now();
+      this.running = true;
+    }
+    pushUndo() {
+      this.undoStack.push({ players: [{ ...this.players[0] }, { ...this.players[1] }], active: this.active });
+      if (this.undoStack.length > 50) this.undoStack.shift();
+    }
+    newPlayer(i) {
+      const cfg2 = this.cfg;
+      const main = cfg2.mainSec * 1e3 + (cfg2.hcOn && cfg2.hcPlayer === i ? cfg2.hcSec * 1e3 : 0);
+      const p = {
+        main,
+        delay: 0,
+        usedThisTurn: 0,
+        overtime: false,
+        periodsLeft: cfg2.periods,
+        period: cfg2.periodSec * 1e3,
+        stonesLeft: cfg2.stones,
+        moves: 0,
+        flagged: false,
+        lastSpoken: Infinity,
+        warned: false,
+        turnMs: 0,
+        lastMoveMs: -1,
+        stageIdx: 0
+      };
+      if (main <= 0 && isByoyomi(cfg2)) this.enterOvertime(p);
+      return p;
+    }
+    enterOvertime(p) {
+      p.overtime = true;
+      p.main = 0;
+      p.periodsLeft = this.cfg.periods;
+      p.stonesLeft = this.cfg.stones;
+      p.period = this.cfg.periodSec * 1e3;
+      p.lastSpoken = Infinity;
+      p.warned = false;
+    }
+    startTurn(i) {
+      const p = this.players[i];
+      p.delay = this.cfg.mode === "delay" ? this.cfg.extraSec * 1e3 : 0;
+      p.usedThisTurn = 0;
+      p.turnMs = 0;
+      p.lastSpoken = Infinity;
+    }
+    consume(i, dt) {
+      const cfg2 = this.cfg;
+      const p = this.players[i];
+      if (p.flagged) return;
+      p.turnMs += dt;
+      if (cfg2.mode === "hourglass") {
+        const d = Math.min(p.main, dt);
+        p.main -= d;
+        this.players[other(i)].main += d;
+        if (p.main <= 0) this.flag(i);
+        return;
+      }
+      if (p.delay > 0) {
+        const d = Math.min(p.delay, dt);
+        p.delay -= d;
+        dt -= d;
+      }
+      if (dt <= 0) return;
+      if (!p.overtime) {
+        const d = Math.min(p.main, dt);
+        p.main -= d;
+        p.usedThisTurn += d;
+        dt -= d;
+        if (p.main <= 0) {
+          if (!isByoyomi(cfg2)) return this.flag(i);
+          this.enterOvertime(p);
+          this.events.overtime();
+        }
+      }
+      if (!p.overtime || dt <= 0) return;
+      p.period -= dt;
+      if (cfg2.mode === "japanese") {
+        while (p.period <= 0 && p.periodsLeft > 1) {
+          p.periodsLeft--;
+          p.period += cfg2.periodSec * 1e3;
+          p.lastSpoken = Infinity;
+          this.events.period(p.periodsLeft);
+        }
+      }
+      if (p.period <= 0) {
+        p.period = 0;
+        this.flag(i);
+      }
+    }
+    endTurn(i) {
+      const cfg2 = this.cfg;
+      const p = this.players[i];
+      p.moves++;
+      p.lastMoveMs = p.turnMs;
+      const stage = cfg2.stages[p.stageIdx];
+      if (stage && cfg2.mode !== "hourglass" && p.moves >= stage.afterMoves) {
+        p.stageIdx++;
+        if (!p.overtime) {
+          p.main += stage.addSec * 1e3;
+          p.lastSpoken = Infinity;
+          this.events.stage();
+        }
+      }
+      switch (cfg2.mode) {
+        case "fischer":
+          p.main += cfg2.extraSec * 1e3;
+          break;
+        case "bronstein":
+          p.main += Math.min(cfg2.extraSec * 1e3, p.usedThisTurn);
+          break;
+        case "japanese":
+          if (p.overtime) p.period = cfg2.periodSec * 1e3;
+          break;
+        case "canadian":
+          if (p.overtime) {
+            p.stonesLeft--;
+            if (p.stonesLeft <= 0) {
+              p.stonesLeft = cfg2.stones;
+              p.period = cfg2.periodSec * 1e3;
+              p.warned = false;
+            }
+          }
+          break;
+      }
+      p.delay = 0;
+    }
+    flag(i) {
+      this.players[i].flagged = true;
+      this.running = false;
+      this.events.flag();
+    }
+  };
+
+  // src/clock.ts
+  var store = {
     get(key, fallback) {
-        try {
-            const raw = localStorage.getItem(key);
-            return raw ? { ...fallback, ...JSON.parse(raw) } : fallback;
-        }
-        catch {
-            return fallback;
-        }
+      try {
+        const raw = localStorage.getItem(key);
+        return raw ? { ...fallback, ...JSON.parse(raw) } : fallback;
+      } catch {
+        return fallback;
+      }
     },
     getArr(key) {
-        try {
-            const raw = localStorage.getItem(key);
-            const v = raw ? JSON.parse(raw) : [];
-            return Array.isArray(v) ? v : [];
-        }
-        catch {
-            return [];
-        }
+      try {
+        const raw = localStorage.getItem(key);
+        const v = raw ? JSON.parse(raw) : [];
+        return Array.isArray(v) ? v : [];
+      } catch {
+        return [];
+      }
     },
     set(key, value) {
-        try {
-            localStorage.setItem(key, JSON.stringify(value));
-        }
-        catch { /* storage unavailable */ }
-    },
-};
-const BASE = { mode: "fischer", mainSec: 300, extraSec: 3, periods: 5, stones: 25, periodSec: 30, hcOn: false, hcPlayer: 1, hcSec: 300, stages: [] };
-const mk = (c) => ({ ...BASE, ...c });
-const BUILTIN = [
+      try {
+        localStorage.setItem(key, JSON.stringify(value));
+      } catch {
+      }
+    }
+  };
+  var BASE = { mode: "fischer", mainSec: 300, extraSec: 3, periods: 5, stones: 25, periodSec: 30, hcOn: false, hcPlayer: 1, hcSec: 300, stages: [] };
+  var mk = (c) => ({ ...BASE, ...c });
+  var BUILTIN = [
     { name: "Go · 30m + 5×30s", cfg: mk({ mode: "japanese", mainSec: 1800, periods: 5, periodSec: 30 }), builtin: true },
     { name: "Go · 10m + 3×30s", cfg: mk({ mode: "japanese", mainSec: 600, periods: 3, periodSec: 30 }), builtin: true },
     { name: "Go · 20m + 25/5m Canadian", cfg: mk({ mode: "canadian", mainSec: 1200, stones: 25, periodSec: 300 }), builtin: true },
@@ -380,471 +597,284 @@ const BUILTIN = [
     { name: "Bronstein 5|3", cfg: mk({ mode: "bronstein", mainSec: 300, extraSec: 3 }), builtin: true },
     { name: "US delay G/30 d5", cfg: mk({ mode: "delay", mainSec: 1800, extraSec: 5 }), builtin: true },
     { name: "Hourglass 1m", cfg: mk({ mode: "hourglass", mainSec: 60 }), builtin: true },
-    { name: "Sudden death 5m", cfg: mk({ mode: "absolute", mainSec: 300 }), builtin: true },
-];
-let cfg = store.get("tk.cfg", BUILTIN[0].cfg);
-if (!Array.isArray(cfg.stages))
-    cfg.stages = [];
-let prefs = store.get("tk.prefs", { threshold: 10, alert: "voice", lang: "", vibrate: true, tapHaptic: true, theme: "auto", layout: "auto" });
-let custom = store.getArr("tk.presets");
-// ---------- clock engine ----------
-const players = [newPlayer(0), newPlayer(1)];
-let active = -1; // whose clock is running (or paused on)
-let running = false;
-let lastTs = 0;
-function newPlayer(i) {
-    const main = cfg.mainSec * 1000 + (cfg.hcOn && cfg.hcPlayer === i ? cfg.hcSec * 1000 : 0);
-    const p = { main, delay: 0, usedThisTurn: 0, overtime: false, periodsLeft: cfg.periods, period: cfg.periodSec * 1000,
-        stonesLeft: cfg.stones, moves: 0, flagged: false, lastSpoken: Infinity, warned: false, turnMs: 0, lastMoveMs: -1, stageIdx: 0 };
-    if (main <= 0 && isByoyomi())
-        enterOvertime(p);
-    return p;
-}
-const isByoyomi = () => cfg.mode === "japanese" || cfg.mode === "canadian";
-function enterOvertime(p) {
-    p.overtime = true;
-    p.main = 0;
-    p.periodsLeft = cfg.periods;
-    p.stonesLeft = cfg.stones;
-    p.period = cfg.periodSec * 1000;
-    p.lastSpoken = Infinity;
-    p.warned = false;
-}
-function startTurn(i) {
-    const p = players[i];
-    p.delay = cfg.mode === "delay" ? cfg.extraSec * 1000 : 0;
-    p.usedThisTurn = 0;
-    p.turnMs = 0;
-    p.lastSpoken = Infinity;
-}
-function consume(i, dt) {
-    const p = players[i];
-    if (p.flagged)
-        return;
-    p.turnMs += dt;
-    if (cfg.mode === "hourglass") {
-        const d = Math.min(p.main, dt);
-        p.main -= d;
-        players[i === 0 ? 1 : 0].main += d; // sand flows to the opponent
-        if (p.main <= 0)
-            flag(i);
-        return;
+    { name: "Sudden death 5m", cfg: mk({ mode: "absolute", mainSec: 300 }), builtin: true }
+  ];
+  var cfg = store.get("tk.cfg", BUILTIN[0].cfg);
+  if (!Array.isArray(cfg.stages)) cfg.stages = [];
+  var prefs = store.get("tk.prefs", { threshold: 10, alert: "voice", lang: "", vibrate: true, tapHaptic: true, theme: "auto", layout: "auto" });
+  var custom = store.getArr("tk.presets");
+  var game = new ClockEngine(cfg, {
+    overtime: () => announceText(cfg.mode === "japanese" ? `Byo-yomi, ${cfg.periods}` : "Overtime"),
+    period: (left) => {
+      announceText(left === 1 ? "Last period" : String(left));
+      buzz("period");
+    },
+    stage: () => buzz("period"),
+    flag: () => {
+      stopLoop();
+      releaseWake();
+      announceText("Time", true);
+      buzz("flag");
+      tone(440, 0.9);
+      render();
     }
-    if (p.delay > 0) {
-        const d = Math.min(p.delay, dt);
-        p.delay -= d;
-        dt -= d;
-    }
-    if (dt <= 0)
-        return;
-    if (!p.overtime) {
-        const d = Math.min(p.main, dt);
-        p.main -= d;
-        p.usedThisTurn += d;
-        dt -= d;
-        if (p.main <= 0) {
-            if (!isByoyomi())
-                return flag(i);
-            enterOvertime(p);
-            announceText(cfg.mode === "japanese" ? `Byo-yomi, ${cfg.periods}` : "Overtime");
-        }
-    }
-    if (!p.overtime || dt <= 0)
-        return;
-    p.period -= dt;
-    if (cfg.mode === "japanese") {
-        while (p.period <= 0 && p.periodsLeft > 1) {
-            p.periodsLeft--;
-            p.period += cfg.periodSec * 1000;
-            p.lastSpoken = Infinity;
-            announceText(p.periodsLeft === 1 ? "Last period" : String(p.periodsLeft));
-            buzz("period");
-        }
-    }
-    if (p.period <= 0) {
-        p.period = 0;
-        flag(i);
-    }
-}
-function endTurn(i) {
-    const p = players[i];
-    p.moves++;
-    p.lastMoveMs = p.turnMs;
-    const stage = cfg.stages[p.stageIdx];
-    if (stage && cfg.mode !== "hourglass" && p.moves >= stage.afterMoves) {
-        p.stageIdx++;
-        if (!p.overtime) {
-            p.main += stage.addSec * 1000;
-            p.lastSpoken = Infinity;
-            buzz("period");
-        }
-    }
-    switch (cfg.mode) {
-        case "fischer":
-            p.main += cfg.extraSec * 1000;
-            break;
-        case "bronstein":
-            p.main += Math.min(cfg.extraSec * 1000, p.usedThisTurn);
-            break;
-        case "japanese":
-            if (p.overtime)
-                p.period = cfg.periodSec * 1000;
-            break;
-        case "canadian":
-            if (p.overtime) {
-                p.stonesLeft--;
-                if (p.stonesLeft <= 0) {
-                    p.stonesLeft = cfg.stones;
-                    p.period = cfg.periodSec * 1000;
-                    p.warned = false;
-                }
-            }
-            break;
-    }
-    p.delay = 0;
-}
-function flag(i) {
-    players[i].flagged = true;
-    running = false;
+  });
+  var { players, undoStack } = game;
+  var timer = 0;
+  function startLoop() {
     stopLoop();
-    releaseWake();
-    announceText("Time", true);
-    buzz("flag");
-    tone(440, 0.9);
-    render();
-}
-/** Remaining ms in the phase that matters for the countdown. */
-function phaseLeft(p) {
-    return p.overtime ? p.period : p.main + p.delay;
-}
-// ---------- loop (10 Hz while running; idle otherwise to save battery) ----------
-// Wall-clock time, not performance.now(): iOS freezes the latter while the app is suspended, but a
-// game clock must keep running for the player on move.
-let timer = 0;
-function startLoop() {
-    stopLoop();
-    lastTs = Date.now();
     timer = window.setInterval(tick, 100);
-}
-function stopLoop() { if (timer) {
-    clearInterval(timer);
-    timer = 0;
-} }
-function tick() {
-    if (!running || active === -1)
-        return;
-    const now = Date.now();
-    const dt = now - lastTs;
-    lastTs = now;
-    const a = active;
-    consume(a, dt);
-    if (running)
-        checkCountdown(a);
+  }
+  function stopLoop() {
+    if (timer) {
+      clearInterval(timer);
+      timer = 0;
+    }
+  }
+  function tick() {
+    if (!game.running || game.active === -1) return;
+    game.charge();
+    if (game.running) checkCountdown(game.active);
     render();
-}
-function checkCountdown(i) {
+  }
+  function checkCountdown(i) {
     const p = players[i];
-    if (cfg.mode === "canadian" && p.overtime && !p.warned && p.period < p.stonesLeft * prefs.threshold * 1000) {
-        p.warned = true;
-        tone(660, 0.25);
-        buzz("warn");
+    if (cfg.mode === "canadian" && p.overtime && !p.warned && p.period < p.stonesLeft * prefs.threshold * 1e3) {
+      p.warned = true;
+      tone(660, 0.25);
+      buzz("warn");
     }
-    if (p.delay > 0)
-        return; // free delay time is not counted down
-    const left = Math.ceil(phaseLeft(p) / 1000);
+    if (p.delay > 0) return;
+    const left = Math.ceil(phaseLeft(p) / 1e3);
     if (left <= prefs.threshold && left > 0 && left < p.lastSpoken) {
-        p.lastSpoken = left;
-        if (prefs.alert === "voice")
-            announceText(String(left));
-        else if (prefs.alert === "beep")
-            tone(left <= 3 ? 1046 : 880, 0.09);
-        buzz("tick");
+      p.lastSpoken = left;
+      if (prefs.alert === "voice") announceText(String(left));
+      else if (prefs.alert === "beep") tone(left <= 3 ? 1046 : 880, 0.09);
+      buzz("tick");
     }
-}
-const undoStack = [];
-function pushUndo() {
-    undoStack.push({ players: [{ ...players[0] }, { ...players[1] }], active });
-    if (undoStack.length > 50)
-        undoStack.shift();
-}
-/** Give the turn back to the player who just pressed, with clocks as they were at that press. Leaves the clock paused. */
-function undo() {
-    const s = undoStack.pop();
-    if (!s)
-        return;
-    stopLoop();
-    releaseWake();
-    players[0] = s.players[0];
-    players[1] = s.players[1];
-    active = s.active;
-    running = false;
-    render();
-}
-// ---------- controls ----------
-function press(i) {
+  }
+  function press(i) {
     unlockAudio();
-    if (players[0].flagged || players[1].flagged)
-        return;
-    if (active === -1) { // first press starts the opponent's clock
-        switchTo(i === 0 ? 1 : 0);
-        return;
-    }
-    if (!running || active !== i)
-        return;
-    pushUndo();
-    endTurn(i);
-    if (prefs.tapHaptic)
-        buzz("tap", true);
-    switchTo(i === 0 ? 1 : 0);
-}
-function switchTo(next) {
-    active = next;
-    startTurn(next);
-    running = true;
+    const result = game.press(i);
+    if (result === "ignored" || result === "flagged") return;
+    if (result === "moved" && prefs.tapHaptic) buzz("tap", true);
     startLoop();
     requestWake();
     render();
-}
-function togglePause() {
+  }
+  function togglePause() {
     unlockAudio();
-    if (players[0].flagged || players[1].flagged)
-        return;
-    if (active === -1) {
-        switchTo(1);
-        return;
-    } // bottom (e.g. White / Black-in-Go) starts
-    running = !running;
-    if (running) {
-        startLoop();
-        requestWake();
-    }
-    else {
-        stopLoop();
-        releaseWake();
-        try {
-            speechSynthesis.cancel();
-        }
-        catch { /* none */ }
+    if (!game.togglePause()) return;
+    if (game.running) {
+      startLoop();
+      requestWake();
+    } else {
+      stopLoop();
+      releaseWake();
+      try {
+        speechSynthesis.cancel();
+      } catch {
+      }
     }
     render();
-}
-function resetGame() {
+  }
+  function undo() {
+    if (!game.undo()) return;
     stopLoop();
     releaseWake();
-    running = false;
-    active = -1;
-    players[0] = newPlayer(0);
-    players[1] = newPlayer(1);
-    undoStack.length = 0;
     render();
-}
-// ---------- rendering ----------
-const $ = (id) => document.getElementById(id);
-const halves = [$("p0"), $("p1")];
-const part = (h, k) => h.querySelector(`[data-k="${k}"]`);
-function fmt(ms) {
-    if (ms <= 0)
-        return "0:00";
-    if (ms < 10000)
-        return (Math.ceil(ms / 100) / 10).toFixed(1);
-    const t = Math.ceil(ms / 1000);
-    const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60;
+  }
+  function resetGame() {
+    stopLoop();
+    releaseWake();
+    game.reset(cfg);
+    render();
+  }
+  var $ = (id) => document.getElementById(id);
+  var halves = [$("p0"), $("p1")];
+  var part = (h, k) => h.querySelector(`[data-k="${k}"]`);
+  function fmt(ms) {
+    if (ms <= 0) return "0:00";
+    if (ms < 1e4) return (Math.ceil(ms / 100) / 10).toFixed(1);
+    const t = Math.ceil(ms / 1e3);
+    const h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), s = t % 60;
     const ss = String(s).padStart(2, "0");
     return h ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
-}
-const fmtShort = (ms) => ms < 60000 ? `${(ms / 1000).toFixed(1)}s` : fmt(ms);
-const short = (sec) => sec >= 60 ? (sec % 60 ? `${Math.floor(sec / 60)}m${sec % 60}s` : `${sec / 60}m`) : `${sec}s`;
-function modeLabel() {
+  }
+  var fmtShort = (ms) => ms < 6e4 ? `${(ms / 1e3).toFixed(1)}s` : fmt(ms);
+  var short = (sec) => sec >= 60 ? sec % 60 ? `${Math.floor(sec / 60)}m${sec % 60}s` : `${sec / 60}m` : `${sec}s`;
+  function modeLabel() {
     switch (cfg.mode) {
-        case "japanese": return `Byo-yomi ${cfg.periods}×${short(cfg.periodSec)}`;
-        case "canadian": return `Canadian ${cfg.stones}/${short(cfg.periodSec)}`;
-        case "fischer": return `Fischer +${cfg.extraSec}s`;
-        case "bronstein": return `Bronstein ${cfg.extraSec}s`;
-        case "delay": return `Delay ${cfg.extraSec}s`;
-        case "hourglass": return "Hourglass";
-        case "absolute": return cfg.stages.length ? `${cfg.stages.length + 1} stages` : "Sudden death";
-        default: return "Sudden death";
+      case "japanese":
+        return `Byo-yomi ${cfg.periods}×${short(cfg.periodSec)}`;
+      case "canadian":
+        return `Canadian ${cfg.stones}/${short(cfg.periodSec)}`;
+      case "fischer":
+        return `Fischer +${cfg.extraSec}s`;
+      case "bronstein":
+        return `Bronstein ${cfg.extraSec}s`;
+      case "delay":
+        return `Delay ${cfg.extraSec}s`;
+      case "hourglass":
+        return "Hourglass";
+      case "absolute":
+        return cfg.stages.length ? `${cfg.stages.length + 1} stages` : "Sudden death";
+      default:
+        return "Sudden death";
     }
-}
-function stonesDots(n, total) {
+  }
+  function stonesDots(n, total) {
     const max = Math.min(total, 10);
     let s = '<span class="stones" aria-hidden="true">';
-    for (let k = 0; k < max; k++)
-        s += `<span class="stone${k < n ? " on" : ""}"></span>`;
+    for (let k = 0; k < max; k++) s += `<span class="stone${k < n ? " on" : ""}"></span>`;
     return s + "</span>";
-}
-function nextStage(p) {
-    return cfg.mode === "hourglass" || p.overtime ? undefined : cfg.stages[p.stageIdx];
-}
-function infoFor(i) {
+  }
+  function infoFor(i) {
     const p = players[i];
-    if (p.flagged)
-        return "Out of time";
-    const next = nextStage(p);
+    if (p.flagged) return "Out of time";
+    const next = nextStage(cfg, p);
     if (next) {
-        const left = next.afterMoves - p.moves;
-        return `<span>${left} move${left === 1 ? "" : "s"} to +${short(next.addSec)}</span>`;
+      const left = next.afterMoves - p.moves;
+      return `<span>${left} move${left === 1 ? "" : "s"} to +${short(next.addSec)}</span>`;
     }
     if (cfg.mode === "japanese") {
-        if (!p.overtime)
-            return `Main time · then ${cfg.periods}×${short(cfg.periodSec)}`;
-        const dots = cfg.periods <= 10 ? stonesDots(p.periodsLeft, cfg.periods) : "";
-        return `${dots}<span>${p.periodsLeft === 1 ? "Last period" : `${p.periodsLeft} periods left`}</span>`;
+      if (!p.overtime) return `Main time · then ${cfg.periods}×${short(cfg.periodSec)}`;
+      const dots = cfg.periods <= 10 ? stonesDots(p.periodsLeft, cfg.periods) : "";
+      return `${dots}<span>${p.periodsLeft === 1 ? "Last period" : `${p.periodsLeft} periods left`}</span>`;
     }
     if (cfg.mode === "canadian") {
-        if (!p.overtime)
-            return `Main time · then ${cfg.stones} stones / ${short(cfg.periodSec)}`;
-        return `<span class="stone on" aria-hidden="true"></span><span>${p.stonesLeft} of ${cfg.stones} stones to play</span>`;
+      if (!p.overtime) return `Main time · then ${cfg.stones} stones / ${short(cfg.periodSec)}`;
+      return `<span class="stone on" aria-hidden="true"></span><span>${p.stonesLeft} of ${cfg.stones} stones to play</span>`;
     }
-    if (cfg.mode === "delay")
-        return active === i && running && p.delay > 0 ? `Delay ${(p.delay / 1000).toFixed(1)}s` : `${cfg.extraSec}s delay each move`;
-    if (cfg.mode === "fischer")
-        return `+${cfg.extraSec}s after each move`;
-    if (cfg.mode === "bronstein")
-        return `Up to ${cfg.extraSec}s back each move`;
-    if (cfg.mode === "hourglass")
-        return "Your thinking time goes to your opponent";
+    if (cfg.mode === "delay") return game.active === i && game.running && p.delay > 0 ? `Delay ${(p.delay / 1e3).toFixed(1)}s` : `${cfg.extraSec}s delay each move`;
+    if (cfg.mode === "fischer") return `+${cfg.extraSec}s after each move`;
+    if (cfg.mode === "bronstein") return `Up to ${cfg.extraSec}s back each move`;
+    if (cfg.mode === "hourglass") return "Your thinking time goes to your opponent";
     return "No added time";
-}
-let lastHtml = ["", ""];
-function render() {
+  }
+  var lastHtml = ["", ""];
+  function render() {
     const someoneFlagged = players[0].flagged || players[1].flagged;
     for (const i of [0, 1]) {
-        const p = players[i], h = halves[i];
-        const left = p.overtime ? p.period : p.main;
-        h.classList.toggle("live", active === i && !p.flagged);
-        h.classList.toggle("flag", p.flagged);
-        h.classList.toggle("low", !p.flagged && phaseLeft(p) <= prefs.threshold * 1000 && phaseLeft(p) > 0 && p.delay <= 0);
-        const shown = p.flagged ? "0:00" : fmt(left);
-        const timeEl = part(h, "time");
-        timeEl.textContent = shown;
-        timeEl.classList.toggle("long", shown.length > 5); // h:mm:ss needs smaller digits to fit
-        part(h, "pill").textContent = p.overtime ? (cfg.mode === "japanese" ? "Byo-yomi" : "Overtime") : modeLabel();
-        const next = nextStage(p);
-        const mv = next ? `Move ${p.moves}/${next.afterMoves}` : `Move ${p.moves}`;
-        part(h, "moves").textContent = p.lastMoveMs >= 0 ? `${mv} · last ${fmtShort(p.lastMoveMs)}` : mv;
-        const html = infoFor(i);
-        if (html !== lastHtml[i]) {
-            part(h, "info").innerHTML = html;
-            lastHtml[i] = html;
-        }
+      const p = players[i], h = halves[i];
+      const left = p.overtime ? p.period : p.main;
+      h.classList.toggle("live", game.active === i && !p.flagged);
+      h.classList.toggle("flag", p.flagged);
+      h.classList.toggle("low", !p.flagged && phaseLeft(p) <= prefs.threshold * 1e3 && phaseLeft(p) > 0 && p.delay <= 0);
+      const shown = p.flagged ? "0:00" : fmt(left);
+      const timeEl = part(h, "time");
+      timeEl.textContent = shown;
+      timeEl.classList.toggle("long", shown.length > 5);
+      part(h, "pill").textContent = p.overtime ? cfg.mode === "japanese" ? "Byo-yomi" : "Overtime" : modeLabel();
+      const next = nextStage(cfg, p);
+      const mv = next ? `Move ${p.moves}/${next.afterMoves}` : `Move ${p.moves}`;
+      part(h, "moves").textContent = p.lastMoveMs >= 0 ? `${mv} · last ${fmtShort(p.lastMoveMs)}` : mv;
+      const html = infoFor(i);
+      if (html !== lastHtml[i]) {
+        part(h, "info").innerHTML = html;
+        lastHtml[i] = html;
+      }
     }
     const play = $("btnPlay");
-    play.querySelector('[data-icon="play"]').toggleAttribute("hidden", running);
-    play.querySelector('[data-icon="pause"]').toggleAttribute("hidden", !running);
-    play.setAttribute("aria-label", running ? "Pause" : "Start");
+    play.querySelector('[data-icon="play"]').toggleAttribute("hidden", game.running);
+    play.querySelector('[data-icon="pause"]').toggleAttribute("hidden", !game.running);
+    play.setAttribute("aria-label", game.running ? "Pause" : "Start");
     $("btnUndo").disabled = undoStack.length === 0;
-    $("hint").textContent = someoneFlagged ? "Flag fell · reset for a new game"
-        : active === -1 ? "Tap your side to start your opponent's clock"
-            : running ? "Tap your side after you move" : "Paused";
-}
-// ---------- sound, speech, haptics, wake lock ----------
-let audio = null;
-function unlockAudio() {
+    $("hint").textContent = someoneFlagged ? "Flag fell · reset for a new game" : game.active === -1 ? "Tap your side to start your opponent's clock" : game.running ? "Tap your side after you move" : "Paused";
+  }
+  var audio = null;
+  function unlockAudio() {
     if (!audio) {
-        try {
-            audio = new (window.AudioContext || window.webkitAudioContext)();
-        }
-        catch {
-            audio = null;
-        }
+      try {
+        audio = new (window.AudioContext || window.webkitAudioContext)();
+      } catch {
+        audio = null;
+      }
     }
-    audio?.resume().catch(() => undefined);
-    // iOS only lets speech start from a user gesture: speak a silent utterance on the first tap.
+    audio?.resume().catch(() => void 0);
     if (!speechUnlocked && prefs.alert === "voice") {
-        speechUnlocked = true;
-        try {
-            const u = new SpeechSynthesisUtterance(" ");
-            u.volume = 0;
-            speechSynthesis.speak(u);
-        }
-        catch { /* none */ }
+      speechUnlocked = true;
+      try {
+        const u = new SpeechSynthesisUtterance(" ");
+        u.volume = 0;
+        speechSynthesis.speak(u);
+      } catch {
+      }
     }
-}
-let speechUnlocked = false;
-function tone(freq, dur) {
-    if (!audio || prefs.alert === "off")
-        return;
+  }
+  var speechUnlocked = false;
+  function tone(freq, dur) {
+    if (!audio || prefs.alert === "off") return;
     const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
     o.frequency.value = freq;
     o.type = "sine";
-    g.gain.setValueAtTime(0.0001, t);
+    g.gain.setValueAtTime(1e-4, t);
     g.gain.exponentialRampToValueAtTime(0.35, t + 0.01);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    g.gain.exponentialRampToValueAtTime(1e-4, t + dur);
     o.connect(g).connect(audio.destination);
     o.start(t);
     o.stop(t + dur + 0.02);
-}
-function announceText(text, force = false) {
-    if (prefs.alert !== "voice" && !force)
-        return;
-    if (prefs.alert === "off")
-        return;
+  }
+  function announceText(text, force = false) {
+    if (prefs.alert !== "voice" && !force) return;
+    if (prefs.alert === "off") return;
     try {
-        speechSynthesis.cancel();
-        const u = new SpeechSynthesisUtterance(text);
-        if (prefs.lang) {
-            u.lang = prefs.lang;
-            const v = speechSynthesis.getVoices().find(x => x.lang === prefs.lang);
-            if (v)
-                u.voice = v;
-        }
-        u.rate = 1.15;
-        speechSynthesis.speak(u);
+      speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      if (prefs.lang) {
+        u.lang = prefs.lang;
+        const v = speechSynthesis.getVoices().find((x) => x.lang === prefs.lang);
+        if (v) u.voice = v;
+      }
+      u.rate = 1.15;
+      speechSynthesis.speak(u);
+    } catch {
     }
-    catch { /* speech unavailable */ }
-}
-const PATTERNS = { tap: [18], tick: [60], warn: [200], period: [120, 60, 120], flag: [400, 120, 400, 120, 400] };
-/** Haptics: Taptic Engine in the iOS app, Vibration API on Android browsers, nothing on iOS Safari (no API). */
-function buzz(kind, isTap = false) {
-    if (!isTap && !prefs.vibrate)
-        return;
+  }
+  var PATTERNS = { tap: [18], tick: [60], warn: [200], period: [120, 60, 120], flag: [400, 120, 400, 120, 400] };
+  function buzz(kind, isTap = false) {
+    if (!isTap && !prefs.vibrate) return;
     try {
-        if (window.taikyokuNative)
-            window.taikyokuNative.haptic(kind);
-        else
-            navigator.vibrate?.(PATTERNS[kind]);
+      if (window.taikyokuNative) window.taikyokuNative.haptic(kind);
+      else navigator.vibrate?.(PATTERNS[kind]);
+    } catch {
     }
-    catch { /* unsupported */ }
-}
-let wake = null;
-function requestWake() {
+  }
+  var wake = null;
+  function requestWake() {
     if (window.taikyokuNative) {
-        window.taikyokuNative.keepAwake(true);
-        return;
+      window.taikyokuNative.keepAwake(true);
+      return;
     }
     const nav = navigator;
-    if (wake || !nav.wakeLock)
-        return;
-    nav.wakeLock.request("screen").then(w => { wake = w; }).catch(() => undefined);
-}
-function releaseWake() {
+    if (wake || !nav.wakeLock) return;
+    nav.wakeLock.request("screen").then((w) => {
+      wake = w;
+    }).catch(() => void 0);
+  }
+  function releaseWake() {
     window.taikyokuNative?.keepAwake(false);
-    wake?.release().catch(() => undefined);
+    wake?.release().catch(() => void 0);
     wake = null;
-}
-/**
- * Picks how the two halves sit. Tall screens stack the players (top half turned to face the
- * opponent); wide screens — landscape iPhone, iPad, an unfolded foldable — put them side by side.
- * "facing" turns each half toward its player; "upright" keeps both readable from one side,
- * like a clock standing beside the board.
- */
-function applyLayout() {
+  }
+  function applyLayout() {
     const wide = window.innerWidth > window.innerHeight * 1.1;
-    const facing = prefs.layout === "facing" || (prefs.layout === "auto" && !wide);
+    const facing = prefs.layout === "facing" || prefs.layout === "auto" && !wide;
     document.body.dataset.layout = `${facing ? "facing" : "upright"}-${wide ? "cols" : "rows"}`;
-}
-function applyTheme() {
-    if (prefs.theme === "auto")
-        delete document.body.dataset.skin;
-    else
-        document.body.dataset.skin = prefs.theme;
-}
-// ---------- settings sheet ----------
-const num = (id) => { const v = Number($(id).value); return Number.isFinite(v) && v > 0 ? Math.floor(v) : 0; };
-const setNum = (id, v) => { $(id).value = String(v); };
-let draftThreshold = prefs.threshold;
-function fillForm(c) {
+  }
+  function applyTheme() {
+    if (prefs.theme === "auto") delete document.body.dataset.skin;
+    else document.body.dataset.skin = prefs.theme;
+  }
+  var num = (id) => {
+    const v = Number($(id).value);
+    return Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+  };
+  var setNum = (id, v) => {
+    $(id).value = String(v);
+  };
+  var draftThreshold = prefs.threshold;
+  function fillForm(c) {
     $("fMode").value = c.mode;
     setNum("fMainMin", Math.floor(c.mainSec / 60));
     setNum("fMainSec", c.mainSec % 60);
@@ -856,87 +886,96 @@ function fillForm(c) {
     $("fHcOn").checked = c.hcOn;
     $("fHcPlayer").value = String(c.hcPlayer);
     setNum("fHcMin", Math.round(c.hcSec / 60));
-    draftStages = (c.stages ?? []).map(s => ({ ...s }));
+    draftStages = (c.stages ?? []).map((s) => ({ ...s }));
     renderStages();
     syncForm();
-}
-function readForm() {
+  }
+  function readForm() {
     const mode = $("fMode").value;
     return {
-        mode,
-        mainSec: num("fMainMin") * 60 + Math.min(59, num("fMainSec")),
-        extraSec: num("fExtra"),
-        periods: Math.max(1, num("fPeriods")),
-        stones: Math.max(1, num("fStones")),
-        periodSec: Math.max(1, num("fPerMin") * 60 + Math.min(59, num("fPerSec"))),
-        hcOn: $("fHcOn").checked,
-        hcPlayer: ($("fHcPlayer").value === "0" ? 0 : 1),
-        hcSec: num("fHcMin") * 60,
-        stages: mode === "hourglass" ? [] : cleanStages(draftStages),
+      mode,
+      mainSec: num("fMainMin") * 60 + Math.min(59, num("fMainSec")),
+      extraSec: num("fExtra"),
+      periods: Math.max(1, num("fPeriods")),
+      stones: Math.max(1, num("fStones")),
+      periodSec: Math.max(1, num("fPerMin") * 60 + Math.min(59, num("fPerSec"))),
+      hcOn: $("fHcOn").checked,
+      hcPlayer: $("fHcPlayer").value === "0" ? 0 : 1,
+      hcSec: num("fHcMin") * 60,
+      stages: mode === "hourglass" ? [] : cleanStages(draftStages)
     };
-}
-// ----- stage editor -----
-let draftStages = [];
-function cleanStages(list) {
-    const seen = new Set();
-    return list
-        .filter(s => s.afterMoves > 0 && s.addSec > 0)
-        .sort((a, b) => a.afterMoves - b.afterMoves)
-        .filter(s => (seen.has(s.afterMoves) ? false : (seen.add(s.afterMoves), true)));
-}
-function renderStages() {
+  }
+  var draftStages = [];
+  function cleanStages(list) {
+    const seen = /* @__PURE__ */ new Set();
+    return list.filter((s) => s.afterMoves > 0 && s.addSec > 0).sort((a, b) => a.afterMoves - b.afterMoves).filter((s) => seen.has(s.afterMoves) ? false : (seen.add(s.afterMoves), true));
+  }
+  function renderStages() {
     const box = $("stageRows");
     box.innerHTML = "";
     draftStages.forEach((s, k) => {
-        const row = document.createElement("div");
-        row.className = "row stage-row";
-        row.innerHTML = `<span class="lbl">Stage ${k + 2}</span>
+      const row = document.createElement("div");
+      row.className = "row stage-row";
+      row.innerHTML = `<span class="lbl">Stage ${k + 2}</span>
       <span class="dur">at move <input type="number" min="1" max="500" id="stMoves${k}" aria-label="Stage ${k + 2} starts after move">
       + <input type="number" min="0" max="600" id="stMin${k}" aria-label="Stage ${k + 2} minutes added"> min
       <button type="button" class="del" aria-label="Remove stage ${k + 2}">×</button></span>`;
-        const mv = row.querySelector(`#stMoves${k}`), mn = row.querySelector(`#stMin${k}`);
-        mv.value = String(s.afterMoves);
-        mn.value = String(Math.round(s.addSec / 60));
-        mv.addEventListener("input", () => { s.afterMoves = Math.max(0, Math.floor(Number(mv.value) || 0)); syncStageNote(); });
-        mn.addEventListener("input", () => { s.addSec = Math.max(0, Math.floor(Number(mn.value) || 0)) * 60; syncStageNote(); });
-        row.querySelector(".del").addEventListener("click", () => { draftStages.splice(k, 1); renderStages(); });
-        box.append(row);
+      const mv = row.querySelector(`#stMoves${k}`), mn = row.querySelector(`#stMin${k}`);
+      mv.value = String(s.afterMoves);
+      mn.value = String(Math.round(s.addSec / 60));
+      mv.addEventListener("input", () => {
+        s.afterMoves = Math.max(0, Math.floor(Number(mv.value) || 0));
+        syncStageNote();
+      });
+      mn.addEventListener("input", () => {
+        s.addSec = Math.max(0, Math.floor(Number(mn.value) || 0)) * 60;
+        syncStageNote();
+      });
+      row.querySelector(".del").addEventListener("click", () => {
+        draftStages.splice(k, 1);
+        renderStages();
+      });
+      box.append(row);
     });
     $("stageFirst").hidden = draftStages.length === 0;
     syncStageNote();
-}
-function syncStageNote() {
-    const first = draftStages.length ? Math.min(...draftStages.map(s => s.afterMoves || Infinity)) : 0;
+  }
+  function syncStageNote() {
+    const first = draftStages.length ? Math.min(...draftStages.map((s) => s.afterMoves || Infinity)) : 0;
     $("stageFirstText").textContent = first && Number.isFinite(first) ? `Main time covers moves 1–${first}` : "";
-}
-function addStage() {
+  }
+  function addStage() {
     const last = draftStages[draftStages.length - 1];
     draftStages.push(last ? { afterMoves: last.afterMoves + 20, addSec: 900 } : { afterMoves: 40, addSec: 1800 });
     renderStages();
-}
-const NOTES = {
+  }
+  var NOTES = {
     japanese: "After main time, each move must be made within one period. Moving in time keeps the period; running past it uses one up. Losing the last period loses the game.",
     canadian: "After main time, play the set number of stones within the period. When all are played, a fresh period starts.",
     fischer: "The increment is added to your clock after every move, so time can build up.",
     bronstein: "After each move you get back the time you used, up to the delay. Your clock never grows past where the move began.",
     delay: "Your clock waits for the delay before it starts counting down on each move. Unused delay is lost.",
     absolute: "One fixed amount of time for the whole game.",
-    hourglass: "Time you spend thinking drains from your clock into your opponent's, like a sand timer. Run out and you lose.",
-};
-function syncForm() {
+    hourglass: "Time you spend thinking drains from your clock into your opponent's, like a sand timer. Run out and you lose."
+  };
+  function syncForm() {
     const mode = $("fMode").value;
-    document.querySelectorAll("[data-for]").forEach(r => { r.hidden = !(r.dataset.for ?? "").split(" ").includes(mode); });
+    document.querySelectorAll("[data-for]").forEach((r) => {
+      r.hidden = !(r.dataset.for ?? "").split(" ").includes(mode);
+    });
     $("lExtra").textContent = mode === "fischer" ? "Increment" : "Delay";
     $("modeNote").textContent = NOTES[mode];
-    document.querySelectorAll("[data-stage]").forEach(r => { r.hidden = mode === "hourglass"; });
+    document.querySelectorAll("[data-stage]").forEach((r) => {
+      r.hidden = mode === "hourglass";
+    });
     const hc = $("fHcOn").checked;
-    document.querySelectorAll("[data-hc]").forEach(r => { r.hidden = !hc; });
+    document.querySelectorAll("[data-hc]").forEach((r) => {
+      r.hidden = !hc;
+    });
     $("thOut").textContent = String(draftThreshold);
-    $("thNote").textContent = mode === "canadian"
-        ? `Last ${draftThreshold}s, plus a warning when time drops below stones left × ${draftThreshold}s`
-        : `Alerts during the last ${draftThreshold} seconds`;
-}
-function fillPrefs() {
+    $("thNote").textContent = mode === "canadian" ? `Last ${draftThreshold}s, plus a warning when time drops below stones left × ${draftThreshold}s` : `Alerts during the last ${draftThreshold} seconds`;
+  }
+  function fillPrefs() {
     draftThreshold = prefs.threshold;
     $("fAlert").value = prefs.alert;
     $("fVib").checked = prefs.vibrate;
@@ -944,145 +983,158 @@ function fillPrefs() {
     $("fTheme").value = prefs.theme;
     $("fLayout").value = prefs.layout;
     fillLangs();
-}
-function fillLangs() {
+  }
+  function fillLangs() {
     const sel = $("fLang");
     let langs = [];
     try {
-        langs = [...new Set(speechSynthesis.getVoices().map(v => v.lang))].sort();
+      langs = [...new Set(speechSynthesis.getVoices().map((v) => v.lang))].sort();
+    } catch {
     }
-    catch { /* none */ }
-    if (prefs.lang && !langs.includes(prefs.lang))
-        langs.unshift(prefs.lang);
+    if (prefs.lang && !langs.includes(prefs.lang)) langs.unshift(prefs.lang);
     let names = null;
     try {
-        names = new Intl.DisplayNames([navigator.language || "en"], { type: "language" });
+      names = new Intl.DisplayNames([navigator.language || "en"], { type: "language" });
+    } catch {
     }
-    catch { /* old browser */ }
     sel.innerHTML = "";
     sel.add(new Option("Device default", ""));
     for (const l of langs) {
-        let label = l;
-        try {
-            label = `${names?.of(l) ?? l} (${l})`;
-        }
-        catch { /* keep code */ }
-        sel.add(new Option(label, l));
+      let label = l;
+      try {
+        label = `${names?.of(l) ?? l} (${l})`;
+      } catch {
+      }
+      sel.add(new Option(label, l));
     }
     sel.value = prefs.lang;
-}
-function renderPresets() {
+  }
+  function renderPresets() {
     const list = $("presetList");
     list.innerHTML = "";
     const all = [...BUILTIN, ...custom];
     all.forEach((p, idx) => {
-        const chip = document.createElement("span");
-        chip.className = "chip";
-        const b = document.createElement("button");
-        b.type = "button";
-        b.textContent = p.name;
-        b.addEventListener("click", () => fillForm(p.cfg));
-        chip.append(b);
-        if (!p.builtin) {
-            const x = document.createElement("button");
-            x.type = "button";
-            x.className = "x";
-            x.textContent = "×";
-            x.setAttribute("aria-label", `Delete preset ${p.name}`);
-            x.addEventListener("click", () => {
-                custom = custom.filter((_, k) => k !== idx - BUILTIN.length);
-                store.set("tk.presets", custom);
-                renderPresets();
-            });
-            chip.append(x);
-        }
-        list.append(chip);
+      const chip = document.createElement("span");
+      chip.className = "chip";
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = p.name;
+      b.addEventListener("click", () => fillForm(p.cfg));
+      chip.append(b);
+      if (!p.builtin) {
+        const x = document.createElement("button");
+        x.type = "button";
+        x.className = "x";
+        x.textContent = "×";
+        x.setAttribute("aria-label", `Delete preset ${p.name}`);
+        x.addEventListener("click", () => {
+          custom = custom.filter((_, k) => k !== idx - BUILTIN.length);
+          store.set("tk.presets", custom);
+          renderPresets();
+        });
+        chip.append(x);
+      }
+      list.append(chip);
     });
-}
-let wasRunning = false;
-function openSettings() {
-    wasRunning = running;
-    if (running)
-        togglePause();
+  }
+  var wasRunning = false;
+  function openSettings() {
+    wasRunning = game.running;
+    if (game.running) togglePause();
     fillForm(cfg);
     fillPrefs();
     renderPresets();
     syncForm();
     $("sheet").hidden = false;
-}
-function closeSettings() {
+  }
+  function closeSettings() {
     $("sheet").hidden = true;
     applyTheme();
     applyLayout();
     render();
-}
-// ---------- wiring ----------
-halves.forEach((h, i) => h.addEventListener("pointerdown", e => { e.preventDefault(); press(i); }));
-halves.forEach((h, i) => h.addEventListener("keydown", e => { if (e.key === "Enter") {
+  }
+  halves.forEach((h, i) => h.addEventListener("pointerdown", (e) => {
     e.preventDefault();
     press(i);
-} }));
-$("btnPlay").addEventListener("click", togglePause);
-$("btnUndo").addEventListener("click", undo);
-$("btnAddStage").addEventListener("click", addStage);
-document.querySelectorAll("[data-proxy]").forEach(b => b.addEventListener("click", () => $(b.dataset.proxy).click()));
-const resetBtn = $("btnReset");
-const resetIcon = resetBtn.innerHTML;
-let resetArmed = 0;
-resetBtn.addEventListener("click", () => {
-    const fresh = active === -1 && players.every(p => p.moves === 0);
-    if (fresh || resetArmed) {
-        clearTimeout(resetArmed);
-        resetArmed = 0;
-        resetBtn.classList.remove("armed");
-        resetBtn.innerHTML = resetIcon;
-        resetGame();
-        return;
+  }));
+  halves.forEach((h, i) => h.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      press(i);
     }
-    if (running)
-        togglePause();
+  }));
+  $("btnPlay").addEventListener("click", togglePause);
+  $("btnUndo").addEventListener("click", undo);
+  $("btnAddStage").addEventListener("click", addStage);
+  document.querySelectorAll("[data-proxy]").forEach((b) => b.addEventListener("click", () => $(b.dataset.proxy).click()));
+  var resetBtn = $("btnReset");
+  var resetIcon = resetBtn.innerHTML;
+  var resetArmed = 0;
+  resetBtn.addEventListener("click", () => {
+    const fresh = game.active === -1 && players.every((p) => p.moves === 0);
+    if (fresh || resetArmed) {
+      clearTimeout(resetArmed);
+      resetArmed = 0;
+      resetBtn.classList.remove("armed");
+      resetBtn.innerHTML = resetIcon;
+      resetGame();
+      return;
+    }
+    if (game.running) togglePause();
     resetBtn.classList.add("armed");
     resetBtn.textContent = "Tap to reset";
-    resetArmed = window.setTimeout(() => { resetArmed = 0; resetBtn.classList.remove("armed"); resetBtn.innerHTML = resetIcon; }, 3000);
-});
-$("btnSettings").addEventListener("click", openSettings);
-$("btnClose").addEventListener("click", () => { closeSettings(); if (wasRunning)
-    togglePause(); });
-$("sheet").addEventListener("click", e => { if (e.target === $("sheet"))
-    $("btnClose").click(); });
-["fMode", "fHcOn"].forEach(id => $(id).addEventListener("change", syncForm));
-$("thDown").addEventListener("click", () => { draftThreshold = Math.max(0, draftThreshold - 1); syncForm(); });
-$("thUp").addEventListener("click", () => { draftThreshold = Math.min(60, draftThreshold + 1); syncForm(); });
-$("fTheme").addEventListener("change", () => {
+    resetArmed = window.setTimeout(() => {
+      resetArmed = 0;
+      resetBtn.classList.remove("armed");
+      resetBtn.innerHTML = resetIcon;
+    }, 3e3);
+  });
+  $("btnSettings").addEventListener("click", openSettings);
+  $("btnClose").addEventListener("click", () => {
+    closeSettings();
+    if (wasRunning) togglePause();
+  });
+  $("sheet").addEventListener("click", (e) => {
+    if (e.target === $("sheet")) $("btnClose").click();
+  });
+  ["fMode", "fHcOn"].forEach((id) => $(id).addEventListener("change", syncForm));
+  $("thDown").addEventListener("click", () => {
+    draftThreshold = Math.max(0, draftThreshold - 1);
+    syncForm();
+  });
+  $("thUp").addEventListener("click", () => {
+    draftThreshold = Math.min(60, draftThreshold + 1);
+    syncForm();
+  });
+  $("fTheme").addEventListener("change", () => {
     const t = $("fTheme").value;
-    if (t === "auto")
-        delete document.body.dataset.skin;
-    else
-        document.body.dataset.skin = t;
-});
-try {
-    speechSynthesis.addEventListener("voiceschanged", () => { if (!$("sheet").hidden)
-        fillLangs(); });
-}
-catch { /* none */ }
-$("btnSave").addEventListener("click", () => {
+    if (t === "auto") delete document.body.dataset.skin;
+    else document.body.dataset.skin = t;
+  });
+  try {
+    speechSynthesis.addEventListener("voiceschanged", () => {
+      if (!$("sheet").hidden) fillLangs();
+    });
+  } catch {
+  }
+  $("btnSave").addEventListener("click", () => {
     const input = $("fPresetName");
     const name = input.value.trim() || modeLabel();
     custom.push({ name, cfg: readForm() });
     store.set("tk.presets", custom);
     input.value = "";
     renderPresets();
-});
-$("form").addEventListener("submit", e => {
+  });
+  $("form").addEventListener("submit", (e) => {
     e.preventDefault();
     prefs = {
-        threshold: draftThreshold,
-        alert: $("fAlert").value,
-        lang: $("fLang").value,
-        vibrate: $("fVib").checked,
-        tapHaptic: $("fTap").checked,
-        theme: $("fTheme").value,
-        layout: $("fLayout").value,
+      threshold: draftThreshold,
+      alert: $("fAlert").value,
+      lang: $("fLang").value,
+      vibrate: $("fVib").checked,
+      tapHaptic: $("fTap").checked,
+      theme: $("fTheme").value,
+      layout: $("fLayout").value
     };
     store.set("tk.prefs", prefs);
     const next = readForm();
@@ -1090,46 +1142,38 @@ $("form").addEventListener("submit", e => {
     cfg = next;
     store.set("tk.cfg", cfg);
     closeSettings();
-    if (changed)
-        resetGame();
-    else if (wasRunning)
-        togglePause();
-});
-document.addEventListener("keydown", e => {
+    if (changed) resetGame();
+    else if (wasRunning) togglePause();
+  });
+  document.addEventListener("keydown", (e) => {
     if (!$("sheet").hidden) {
-        if (e.key === "Escape")
-            $("btnClose").click();
-        return;
+      if (e.key === "Escape") $("btnClose").click();
+      return;
     }
     if (e.key === " ") {
-        e.preventDefault();
-        if (active === -1)
-            togglePause();
-        else
-            press(active);
+      e.preventDefault();
+      if (game.active === -1) togglePause();
+      else press(game.active);
+    } else if (e.key === "p" || e.key === "P") togglePause();
+    else if (e.key === "u" || e.key === "U") undo();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && game.running) {
+      tick();
+      requestWake();
     }
-    else if (e.key === "p" || e.key === "P")
-        togglePause();
-    else if (e.key === "u" || e.key === "U")
-        undo();
-});
-document.addEventListener("visibilitychange", () => {
-    // The app may have been suspended; catch the running clock up immediately on return.
-    if (document.visibilityState === "visible" && running) {
-        tick();
-        requestWake();
-    }
-});
-window.addEventListener("resize", applyLayout);
-$("fLayout").addEventListener("change", () => {
+  });
+  window.addEventListener("resize", applyLayout);
+  $("fLayout").addEventListener("change", () => {
     const prev = prefs.layout;
     prefs.layout = $("fLayout").value;
     applyLayout();
-    prefs.layout = prev; // committed on Apply
-});
-applyTheme();
-applyLayout();
-render();
+    prefs.layout = prev;
+  });
+  applyTheme();
+  applyLayout();
+  render();
+})();
 
 </script>
 </body>

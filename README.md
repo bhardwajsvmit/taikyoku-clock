@@ -23,6 +23,7 @@ A two-player game clock for Go, chess, shogi and other board games. It is writte
 ```bash
 npm install
 npm run build          # dist/game-clock.html + www/
+npm test               # timing rules (needs Node 22.18 or later)
 ```
 
 ## Run on iPhone / iPad (needs a Mac with Xcode 16 or later)
@@ -58,9 +59,11 @@ These were changed from the Capacitor template:
 ## Project layout
 
 ```
-src/clock.ts         clock engine, UI, settings (shared by web + iOS)
+src/engine.ts        timing rules and game state, no DOM (shared by web + iOS)
+src/clock.ts         UI, sound, settings (shared by web + iOS)
 src/native-entry.ts  iOS bridge: haptics, keep-awake, status bar (bundled into www/native.js)
 src/index.html       markup + styles
+test/                tests for the timing rules
 build.mjs            builds dist/ and www/
 scripts/             font download and icon renderer
 assets/              bundled fonts, app icon
