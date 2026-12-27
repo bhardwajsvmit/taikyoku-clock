@@ -1,34 +1,21 @@
 // Taikyoku Clock — two-player game clock for Go, chess and other board games.
-// Compiled with `node build.mjs` and inlined into a single HTML page.
+// Rendering, sound, storage and settings. The timing rules are in engine.ts.
+// Bundled with `node build.mjs` and inlined into a single HTML page.
+import { ClockEngine, nextStage, phaseLeft } from "./engine.ts";
+import type { Config, Mode, Side, Stage } from "./engine.ts";
 
-type Mode = "absolute" | "fischer" | "bronstein" | "delay" | "japanese" | "canadian" | "hourglass";
 type AlertMethod = "off" | "beep" | "voice";
 type Theme = "auto" | "wood" | "sakura" | "ocean" | "contrast" | "light" | "dark";
-type Side = 0 | 1; // 0 = top/left player, 1 = bottom/right player
 type Layout = "auto" | "facing" | "upright";
 type Haptic = "tap" | "tick" | "warn" | "period" | "flag";
-
-/** One extra time stage: once a player completes `afterMoves` moves, `addSec` is added to their main time. */
-interface Stage { afterMoves: number; addSec: number }
 
 /** Hooks provided by the native iOS/iPadOS shell (www/native.js). Absent in a browser. */
 interface NativeBridge {
   haptic(kind: Haptic): void;
   keepAwake(on: boolean): void;
 }
-interface Window { taikyokuNative?: NativeBridge }
-
-interface Config {
-  mode: Mode;
-  mainSec: number;
-  extraSec: number; // increment / delay seconds
-  periods: number; // Japanese byo-yomi periods
-  stones: number; // Canadian stones per period
-  periodSec: number; // byo-yomi period length
-  hcOn: boolean;
-  hcPlayer: Side;
-  hcSec: number;
-  stages: Stage[]; // multi-stage controls, e.g. 90 min for 40 moves then +30 min
+declare global {
+  interface Window { taikyokuNative?: NativeBridge }
 }
 
 interface Prefs {
@@ -42,23 +29,6 @@ interface Prefs {
 }
 
 interface Preset { name: string; cfg: Config; builtin?: boolean }
-
-interface Player {
-  main: number; // ms
-  delay: number; // ms of free delay left this turn (simple delay)
-  usedThisTurn: number; // ms of main time used this turn (Bronstein)
-  overtime: boolean;
-  periodsLeft: number;
-  period: number; // ms left in current byo-yomi period
-  stonesLeft: number;
-  moves: number;
-  flagged: boolean;
-  lastSpoken: number;
-  warned: boolean;
-  turnMs: number; // wall time spent on the current move
-  lastMoveMs: number; // how long the previous move took (-1 = none yet)
-  stageIdx: number; // next entry of cfg.stages still to be reached
-}
 
 // ---------- persistence ----------
 const store = {
@@ -103,140 +73,35 @@ let prefs: Prefs = store.get<Prefs>("tk.prefs", { threshold: 10, alert: "voice",
 let custom: Preset[] = store.getArr<Preset>("tk.presets");
 
 // ---------- clock engine ----------
-const players: [Player, Player] = [newPlayer(0), newPlayer(1)];
-let active: Side | -1 = -1; // whose clock is running (or paused on)
-let running = false;
-let lastTs = 0;
-
-function newPlayer(i: Side): Player {
-  const main = cfg.mainSec * 1000 + (cfg.hcOn && cfg.hcPlayer === i ? cfg.hcSec * 1000 : 0);
-  const p: Player = { main, delay: 0, usedThisTurn: 0, overtime: false, periodsLeft: cfg.periods, period: cfg.periodSec * 1000,
-    stonesLeft: cfg.stones, moves: 0, flagged: false, lastSpoken: Infinity, warned: false, turnMs: 0, lastMoveMs: -1, stageIdx: 0 };
-  if (main <= 0 && isByoyomi()) enterOvertime(p);
-  return p;
-}
-
-const isByoyomi = (): boolean => cfg.mode === "japanese" || cfg.mode === "canadian";
-
-function enterOvertime(p: Player): void {
-  p.overtime = true;
-  p.main = 0;
-  p.periodsLeft = cfg.periods;
-  p.stonesLeft = cfg.stones;
-  p.period = cfg.periodSec * 1000;
-  p.lastSpoken = Infinity;
-  p.warned = false;
-}
-
-function startTurn(i: Side): void {
-  const p = players[i];
-  p.delay = cfg.mode === "delay" ? cfg.extraSec * 1000 : 0;
-  p.usedThisTurn = 0;
-  p.turnMs = 0;
-  p.lastSpoken = Infinity;
-}
-
-function consume(i: Side, dt: number): void {
-  const p = players[i];
-  if (p.flagged) return;
-  p.turnMs += dt;
-  if (cfg.mode === "hourglass") {
-    const d = Math.min(p.main, dt);
-    p.main -= d;
-    players[i === 0 ? 1 : 0].main += d; // sand flows to the opponent
-    if (p.main <= 0) flag(i);
-    return;
-  }
-  if (p.delay > 0) {
-    const d = Math.min(p.delay, dt);
-    p.delay -= d; dt -= d;
-  }
-  if (dt <= 0) return;
-  if (!p.overtime) {
-    const d = Math.min(p.main, dt);
-    p.main -= d; p.usedThisTurn += d; dt -= d;
-    if (p.main <= 0) {
-      if (!isByoyomi()) return flag(i);
-      enterOvertime(p);
-      announceText(cfg.mode === "japanese" ? `Byo-yomi, ${cfg.periods}` : "Overtime");
-    }
-  }
-  if (!p.overtime || dt <= 0) return;
-  p.period -= dt;
-  if (cfg.mode === "japanese") {
-    while (p.period <= 0 && p.periodsLeft > 1) {
-      p.periodsLeft--;
-      p.period += cfg.periodSec * 1000;
-      p.lastSpoken = Infinity;
-      announceText(p.periodsLeft === 1 ? "Last period" : String(p.periodsLeft));
-      buzz("period");
-    }
-  }
-  if (p.period <= 0) { p.period = 0; flag(i); }
-}
-
-function endTurn(i: Side): void {
-  const p = players[i];
-  p.moves++;
-  p.lastMoveMs = p.turnMs;
-  const stage = cfg.stages[p.stageIdx];
-  if (stage && cfg.mode !== "hourglass" && p.moves >= stage.afterMoves) {
-    p.stageIdx++;
-    if (!p.overtime) {
-      p.main += stage.addSec * 1000;
-      p.lastSpoken = Infinity;
-      buzz("period");
-    }
-  }
-  switch (cfg.mode) {
-    case "fischer": p.main += cfg.extraSec * 1000; break;
-    case "bronstein": p.main += Math.min(cfg.extraSec * 1000, p.usedThisTurn); break;
-    case "japanese": if (p.overtime) p.period = cfg.periodSec * 1000; break;
-    case "canadian":
-      if (p.overtime) {
-        p.stonesLeft--;
-        if (p.stonesLeft <= 0) { p.stonesLeft = cfg.stones; p.period = cfg.periodSec * 1000; p.warned = false; }
-      }
-      break;
-  }
-  p.delay = 0;
-}
-
-function flag(i: Side): void {
-  players[i].flagged = true;
-  running = false;
-  stopLoop();
-  releaseWake();
-  announceText("Time", true);
-  buzz("flag");
-  tone(440, 0.9);
-  render();
-}
-
-/** Remaining ms in the phase that matters for the countdown. */
-function phaseLeft(p: Player): number {
-  return p.overtime ? p.period : p.main + p.delay;
-}
+const game = new ClockEngine(cfg, {
+  overtime: () => announceText(cfg.mode === "japanese" ? `Byo-yomi, ${cfg.periods}` : "Overtime"),
+  period: left => { announceText(left === 1 ? "Last period" : String(left)); buzz("period"); },
+  stage: () => buzz("period"),
+  flag: () => {
+    stopLoop();
+    releaseWake();
+    announceText("Time", true);
+    buzz("flag");
+    tone(440, 0.9);
+    render();
+  },
+});
+const { players, undoStack } = game; // the engine updates both in place
 
 // ---------- loop (10 Hz while running; idle otherwise to save battery) ----------
-// Wall-clock time, not performance.now(): iOS freezes the latter while the app is suspended, but a
-// game clock must keep running for the player on move.
+// The loop only refreshes the display and the countdown: the engine charges time from the wall
+// clock, so nothing is lost when a tap or a pause lands between two ticks.
 let timer = 0;
 function startLoop(): void {
   stopLoop();
-  lastTs = Date.now();
   timer = window.setInterval(tick, 100);
 }
 function stopLoop(): void { if (timer) { clearInterval(timer); timer = 0; } }
 
 function tick(): void {
-  if (!running || active === -1) return;
-  const now = Date.now();
-  const dt = now - lastTs;
-  lastTs = now;
-  const a = active;
-  consume(a, dt);
-  if (running) checkCountdown(a);
+  if (!game.running || game.active === -1) return;
+  game.charge();
+  if (game.running) checkCountdown(game.active);
   render();
 }
 
@@ -256,43 +121,12 @@ function checkCountdown(i: Side): void {
   }
 }
 
-// ---------- undo ----------
-interface Snapshot { players: [Player, Player]; active: Side | -1 }
-const undoStack: Snapshot[] = [];
-function pushUndo(): void {
-  undoStack.push({ players: [{ ...players[0] }, { ...players[1] }], active });
-  if (undoStack.length > 50) undoStack.shift();
-}
-/** Give the turn back to the player who just pressed, with clocks as they were at that press. Leaves the clock paused. */
-function undo(): void {
-  const s = undoStack.pop();
-  if (!s) return;
-  stopLoop(); releaseWake();
-  players[0] = s.players[0]; players[1] = s.players[1];
-  active = s.active;
-  running = false;
-  render();
-}
-
 // ---------- controls ----------
 function press(i: Side): void {
   unlockAudio();
-  if (players[0].flagged || players[1].flagged) return;
-  if (active === -1) { // first press starts the opponent's clock
-    switchTo(i === 0 ? 1 : 0);
-    return;
-  }
-  if (!running || active !== i) return;
-  pushUndo();
-  endTurn(i);
-  if (prefs.tapHaptic) buzz("tap", true);
-  switchTo(i === 0 ? 1 : 0);
-}
-
-function switchTo(next: Side): void {
-  active = next;
-  startTurn(next);
-  running = true;
+  const result = game.press(i);
+  if (result === "ignored" || result === "flagged") return; // a fallen flag has already been shown
+  if (result === "moved" && prefs.tapHaptic) buzz("tap", true);
   startLoop();
   requestWake();
   render();
@@ -300,21 +134,21 @@ function switchTo(next: Side): void {
 
 function togglePause(): void {
   unlockAudio();
-  if (players[0].flagged || players[1].flagged) return;
-  if (active === -1) { switchTo(1); return; } // bottom (e.g. White / Black-in-Go) starts
-  running = !running;
-  if (running) { startLoop(); requestWake(); } else { stopLoop(); releaseWake(); try { speechSynthesis.cancel(); } catch { /* none */ } }
+  if (!game.togglePause()) return;
+  if (game.running) { startLoop(); requestWake(); } else { stopLoop(); releaseWake(); try { speechSynthesis.cancel(); } catch { /* none */ } }
+  render();
+}
+
+function undo(): void {
+  if (!game.undo()) return;
+  stopLoop(); releaseWake();
   render();
 }
 
 function resetGame(): void {
   stopLoop();
   releaseWake();
-  running = false;
-  active = -1;
-  players[0] = newPlayer(0);
-  players[1] = newPlayer(1);
-  undoStack.length = 0;
+  game.reset(cfg);
   render();
 }
 
@@ -354,14 +188,10 @@ function stonesDots(n: number, total: number): string {
   return s + "</span>";
 }
 
-function nextStage(p: Player): Stage | undefined {
-  return cfg.mode === "hourglass" || p.overtime ? undefined : cfg.stages[p.stageIdx];
-}
-
 function infoFor(i: Side): string {
   const p = players[i];
   if (p.flagged) return "Out of time";
-  const next = nextStage(p);
+  const next = nextStage(cfg, p);
   if (next) {
     const left = next.afterMoves - p.moves;
     return `<span>${left} move${left === 1 ? "" : "s"} to +${short(next.addSec)}</span>`;
@@ -375,7 +205,7 @@ function infoFor(i: Side): string {
     if (!p.overtime) return `Main time · then ${cfg.stones} stones / ${short(cfg.periodSec)}`;
     return `<span class="stone on" aria-hidden="true"></span><span>${p.stonesLeft} of ${cfg.stones} stones to play</span>`;
   }
-  if (cfg.mode === "delay") return active === i && running && p.delay > 0 ? `Delay ${(p.delay / 1000).toFixed(1)}s` : `${cfg.extraSec}s delay each move`;
+  if (cfg.mode === "delay") return game.active === i && game.running && p.delay > 0 ? `Delay ${(p.delay / 1000).toFixed(1)}s` : `${cfg.extraSec}s delay each move`;
   if (cfg.mode === "fischer") return `+${cfg.extraSec}s after each move`;
   if (cfg.mode === "bronstein") return `Up to ${cfg.extraSec}s back each move`;
   if (cfg.mode === "hourglass") return "Your thinking time goes to your opponent";
@@ -388,7 +218,7 @@ function render(): void {
   for (const i of [0, 1] as Side[]) {
     const p = players[i], h = halves[i];
     const left = p.overtime ? p.period : p.main;
-    h.classList.toggle("live", active === i && !p.flagged);
+    h.classList.toggle("live", game.active === i && !p.flagged);
     h.classList.toggle("flag", p.flagged);
     h.classList.toggle("low", !p.flagged && phaseLeft(p) <= prefs.threshold * 1000 && phaseLeft(p) > 0 && p.delay <= 0);
     const shown = p.flagged ? "0:00" : fmt(left);
@@ -396,20 +226,20 @@ function render(): void {
     timeEl.textContent = shown;
     timeEl.classList.toggle("long", shown.length > 5); // h:mm:ss needs smaller digits to fit
     part(h, "pill").textContent = p.overtime ? (cfg.mode === "japanese" ? "Byo-yomi" : "Overtime") : modeLabel();
-    const next = nextStage(p);
+    const next = nextStage(cfg, p);
     const mv = next ? `Move ${p.moves}/${next.afterMoves}` : `Move ${p.moves}`;
     part(h, "moves").textContent = p.lastMoveMs >= 0 ? `${mv} · last ${fmtShort(p.lastMoveMs)}` : mv;
     const html = infoFor(i);
     if (html !== lastHtml[i]) { part(h, "info").innerHTML = html; lastHtml[i] = html; }
   }
   const play = $("btnPlay");
-  (play.querySelector('[data-icon="play"]') as SVGElement).toggleAttribute("hidden", running);
-  (play.querySelector('[data-icon="pause"]') as SVGElement).toggleAttribute("hidden", !running);
-  play.setAttribute("aria-label", running ? "Pause" : "Start");
+  (play.querySelector('[data-icon="play"]') as SVGElement).toggleAttribute("hidden", game.running);
+  (play.querySelector('[data-icon="pause"]') as SVGElement).toggleAttribute("hidden", !game.running);
+  play.setAttribute("aria-label", game.running ? "Pause" : "Start");
   $<HTMLButtonElement>("btnUndo").disabled = undoStack.length === 0;
   $("hint").textContent = someoneFlagged ? "Flag fell · reset for a new game"
-    : active === -1 ? "Tap your side to start your opponent's clock"
-    : running ? "Tap your side after you move" : "Paused";
+    : game.active === -1 ? "Tap your side to start your opponent's clock"
+    : game.running ? "Tap your side after you move" : "Paused";
 }
 
 // ---------- sound, speech, haptics, wake lock ----------
@@ -642,8 +472,8 @@ function renderPresets(): void {
 
 let wasRunning = false;
 function openSettings(): void {
-  wasRunning = running;
-  if (running) togglePause();
+  wasRunning = game.running;
+  if (game.running) togglePause();
   fillForm(cfg); fillPrefs(); renderPresets(); syncForm();
   $("sheet").hidden = false;
 }
@@ -666,14 +496,14 @@ const resetBtn = $("btnReset");
 const resetIcon = resetBtn.innerHTML;
 let resetArmed = 0;
 resetBtn.addEventListener("click", () => {
-  const fresh = active === -1 && players.every(p => p.moves === 0);
+  const fresh = game.active === -1 && players.every(p => p.moves === 0);
   if (fresh || resetArmed) {
     clearTimeout(resetArmed); resetArmed = 0;
     resetBtn.classList.remove("armed"); resetBtn.innerHTML = resetIcon;
     resetGame();
     return;
   }
-  if (running) togglePause();
+  if (game.running) togglePause();
   resetBtn.classList.add("armed"); resetBtn.textContent = "Tap to reset";
   resetArmed = window.setTimeout(() => { resetArmed = 0; resetBtn.classList.remove("armed"); resetBtn.innerHTML = resetIcon; }, 3000);
 });
@@ -723,13 +553,13 @@ document.addEventListener("keydown", e => {
   if (!$("sheet").hidden) { if (e.key === "Escape") $("btnClose").click(); return; }
   if (e.key === " ") {
     e.preventDefault();
-    if (active === -1) togglePause(); else press(active);
+    if (game.active === -1) togglePause(); else press(game.active);
   } else if (e.key === "p" || e.key === "P") togglePause();
   else if (e.key === "u" || e.key === "U") undo();
 });
 document.addEventListener("visibilitychange", () => {
   // The app may have been suspended; catch the running clock up immediately on return.
-  if (document.visibilityState === "visible" && running) { tick(); requestWake(); }
+  if (document.visibilityState === "visible" && game.running) { tick(); requestWake(); }
 });
 
 window.addEventListener("resize", applyLayout);

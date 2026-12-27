@@ -6,7 +6,8 @@
   "scripts": {
     "build": "node build.mjs",
     "ios:sync": "node build.mjs && cap sync ios",
-    "ios:open": "cap open ios"
+    "ios:open": "cap open ios",
+    "test": "tsc -p tsconfig.test.json && node --test \"test/*.test.ts\""
   },
   "dependencies": {
     "@capacitor-community/keep-awake": "8.0.1",
@@ -17,7 +18,11 @@
   },
   "devDependencies": {
     "@capacitor/cli": "8.6.0",
+    "@types/node": "22.20.8",
     "esbuild": "0.28.2",
     "typescript": "6.0.2"
+  },
+  "engines": {
+    "node": ">=22.18"
   }
 }
