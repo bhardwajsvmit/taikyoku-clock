@@ -17,12 +17,12 @@ import { Settings } from "./src/components/Settings";
 import { createEffects } from "./src/effects";
 import { ClockEngine, hintFor, viewFor } from "./src/engine";
 import type { Config, Layout, Prefs, Preset, Side, Theme } from "./src/engine";
-import { loadSettings, saveConfig, savePrefs, savePresets } from "./src/storage";
+import { autosaveGame, loadGame, loadSettings, saveConfig, savePrefs, savePresets } from "./src/storage";
 import { paletteFor } from "./src/themes";
 
 SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
-interface Loaded { engine: ClockEngine; presets: Preset[] }
+interface Loaded { engine: ClockEngine; presets: Preset[]; saveGame: () => void }
 
 export default function App() {
   const [fontsLoaded, fontError] = useFonts({
@@ -36,13 +36,14 @@ export default function App() {
 
   useEffect(() => {
     let live = true;
-    loadSettings().then(({ cfg, prefs, presets }) => {
+    Promise.all([loadSettings(), loadGame()]).then(([{ cfg, prefs, presets }, game]) => {
       if (!live) return;
       // The engine needs the effects and the effects need the engine's tick, so the timer calls through a ref.
       const tick = { current: () => undefined as void };
       const engine = new ClockEngine(cfg, prefs, createEffects(() => tick.current()));
       tick.current = engine.tick;
-      setLoaded({ engine, presets });
+      engine.restore(game);
+      setLoaded({ engine, presets, saveGame: autosaveGame(engine) });
     });
     return () => { live = false; };
   }, []);
@@ -55,7 +56,7 @@ export default function App() {
   if (!ready) return null;
   return (
     <SafeAreaProvider>
-      <Clock engine={loaded.engine} initialPresets={loaded.presets} />
+      <Clock engine={loaded.engine} initialPresets={loaded.presets} saveGame={loaded.saveGame} />
     </SafeAreaProvider>
   );
 }
@@ -70,7 +71,7 @@ function useReduceMotion(): boolean {
   return reduce;
 }
 
-function Clock({ engine, initialPresets }: { engine: ClockEngine; initialPresets: Preset[] }) {
+function Clock({ engine, initialPresets, saveGame }: { engine: ClockEngine; initialPresets: Preset[]; saveGame: () => void }) {
   useSyncExternalStore(engine.subscribe, engine.getVersion);
   const { width, height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
@@ -95,9 +96,10 @@ function Clock({ engine, initialPresets }: { engine: ClockEngine; initialPresets
   useEffect(() => {
     const sub = AppState.addEventListener("change", state => {
       if (state === "active") engine.resume();
+      else saveGame(); // iOS may close the app from here without further notice
     });
     return () => sub.remove();
-  }, [engine]);
+  }, [engine, saveGame]);
 
   // Tall screens stack the players, with the top half turned to face the opponent. Wide screens (landscape,
   // iPad, an unfolded foldable) put them side by side, facing each other or both upright beside the board.

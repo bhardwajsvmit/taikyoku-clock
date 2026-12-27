@@ -95,6 +95,9 @@ const other = (i: Side): Side => (i === 0 ? 1 : 0);
 
 interface Snapshot { players: [Player, Player]; active: Side | -1 }
 
+/** A game in progress as plain data, ready for JSON. */
+export interface SavedGame extends Snapshot { v: 1; cfg: Config; undo: Snapshot[] }
+
 export class ClockEngine {
   cfg: Config;
   prefs: Prefs;
@@ -356,6 +359,35 @@ export class ClockEngine {
     this.changed();
   }
 
+  /** The game in progress, or null if none has started. Shares its objects with the engine, so serialise it right away. */
+  save(): SavedGame | null {
+    return this.active === -1 ? null : { v: 1, cfg: this.cfg, players: this.players, active: this.active, undo: this.undoStack };
+  }
+
+  /**
+   * Brings back a saved game, paused: time since the save is charged to nobody. Returns false, leaving the
+   * current game as it was, if the save is missing or damaged.
+   */
+  restore(raw: unknown): boolean {
+    const saved = record(raw);
+    if (!saved || saved.v !== 1 || !record(saved.cfg)) return false;
+    const cfg = parseConfig(saved.cfg);
+    const game = parseSnapshot(saved, cfg);
+    if (!game || !Array.isArray(saved.undo)) return false;
+    const undo: Snapshot[] = [];
+    for (const item of saved.undo) {
+      const s = parseSnapshot(item, cfg);
+      if (!s) return false;
+      undo.push(s);
+    }
+    this.setConfig(cfg);
+    this.players = game.players;
+    this.active = game.active;
+    this.undoStack = undo;
+    this.changed();
+    return true;
+  }
+
   setConfig(cfg: Config): void {
     this.cfg = cfg;
     this.reset();
@@ -597,6 +629,32 @@ export function parseConfig(raw: unknown): Config {
     hcSec: count(r.hcSec, d.hcSec),
     stages,
   };
+}
+
+function parsePlayer(raw: unknown, cfg: Config): Player | null {
+  const r = record(raw);
+  if (!r) return null;
+  const num = (k: keyof Player, min = 0): number => {
+    const v = r[k];
+    return typeof v === "number" && Number.isFinite(v) && v >= min ? v : NaN;
+  };
+  const { overtime, flagged, warned } = r;
+  if (typeof overtime !== "boolean" || typeof flagged !== "boolean" || typeof warned !== "boolean") return null;
+  const p: Player = {
+    main: num("main"), delay: num("delay"), usedThisTurn: num("usedThisTurn"), overtime,
+    periodsLeft: num("periodsLeft"), period: num("period"), stonesLeft: num("stonesLeft"), moves: num("moves"), flagged,
+    lastSpoken: r.lastSpoken === null ? Infinity : num("lastSpoken"), // JSON has no Infinity, so it is stored as null
+    warned, turnMs: num("turnMs"), lastMoveMs: num("lastMoveMs", -1), stageIdx: num("stageIdx"),
+  };
+  if (p.stageIdx > cfg.stages.length) return null;
+  return Object.values(p).some(v => Number.isNaN(v)) ? null : p;
+}
+
+function parseSnapshot(raw: unknown, cfg: Config): Snapshot | null {
+  const r = record(raw);
+  if (!r || (r.active !== 0 && r.active !== 1) || !Array.isArray(r.players) || r.players.length !== 2) return null;
+  const a = parsePlayer(r.players[0], cfg), b = parsePlayer(r.players[1], cfg);
+  return a && b ? { players: [a, b], active: r.active } : null;
 }
 
 export function parsePrefs(raw: unknown): Prefs {

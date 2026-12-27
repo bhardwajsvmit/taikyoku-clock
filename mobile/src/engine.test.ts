@@ -367,3 +367,77 @@ test("stored settings are checked: bad values fall back and good ones are kept",
   assert.equal(list[0].name, "Club");
   assert.equal(list[0].cfg.mainSec, 600);
 });
+
+/** What storage gives back after the app restarts. */
+const stored = (e: ClockEngine): unknown => JSON.parse(JSON.stringify(e.save()));
+
+test("a game that has not started is not saved", () => {
+  assert.equal(setup({ mode: "absolute" }).e.save(), null);
+});
+
+test("a saved game comes back paused in every time system, and plays on as before", () => {
+  for (const mode of ["absolute", "fischer", "bronstein", "delay", "japanese", "canadian", "hourglass"] as const) {
+    const c = { mode, mainSec: 20, extraSec: 3, periods: 3, periodSec: 30, stones: 5, stages: [] };
+    const a = setup(c);
+    start(a, 0);
+    a.run(2000); a.e.press(0);
+    a.run(5000); a.e.press(1);
+    a.run(1500);
+    const b = setup({ mode: "absolute", mainSec: 1 });
+    assert.equal(b.e.restore(stored(a.e)), true, mode);
+    assert.equal(b.e.running, false);
+    assert.equal(b.log.loop, false);
+    assert.deepEqual(b.e.cfg, a.e.cfg);
+    assert.deepEqual(b.e.players, a.e.players);
+    b.wait(3_600_000); // an hour closed costs nobody anything
+    b.e.togglePause();
+    for (const t of [a, b]) { t.run(1000); t.e.press(0); t.run(700); }
+    assert.deepEqual(b.e.players, a.e.players, mode);
+    assert.equal(b.e.active, a.e.active);
+  }
+});
+
+test("byo-yomi, stages and undo survive a restart", () => {
+  const a = setup({ mode: "japanese", mainSec: 10, periods: 3, periodSec: 30, stages: [{ afterMoves: 1, addSec: 5 }] });
+  start(a, 0);
+  a.run(1000); a.e.press(0);
+  a.run(45_000); // player 1 is in the second period
+  const b = setup({});
+  assert.equal(b.e.restore(stored(a.e)), true);
+  assert.equal(b.e.players[0].stageIdx, 1);
+  assert.equal(b.e.players[1].periodsLeft, 2);
+  assert.equal(b.e.players[1].period, 25_000);
+  b.e.undo();
+  assert.equal(b.e.active, 0);
+  assert.equal(b.e.players[0].main, 9000);
+});
+
+test("a finished game comes back finished", () => {
+  const a = setup({ mode: "absolute", mainSec: 5 });
+  start(a, 0);
+  a.run(6000);
+  const b = setup({});
+  assert.equal(b.e.restore(stored(a.e)), true);
+  assert.equal(b.e.players[0].flagged, true);
+  b.e.togglePause();
+  assert.equal(b.e.running, false);
+});
+
+test("a missing or damaged save is ignored", () => {
+  const a = setup({ mode: "absolute", mainSec: 60 });
+  start(a, 0);
+  a.run(1000); a.e.press(0);
+  const edit = (f: (s: any) => void): unknown => { const s = stored(a.e) as any; f(s); return s; };
+  const bad = [
+    undefined, null, "x", [], {},
+    edit(s => { s.v = 2; }), edit(s => { s.active = -1; }), edit(s => { delete s.cfg; }), edit(s => { s.players.pop(); }),
+    edit(s => { s.players[0].main = "60"; }), edit(s => { s.players[1].main = null; }), edit(s => { s.players[1].stageIdx = 9; }),
+    edit(s => { delete s.players[0].flagged; }), edit(s => { s.undo = null; }), edit(s => { s.undo[0].active = 5; }),
+  ];
+  for (const raw of bad) {
+    const b = setup({ mode: "absolute", mainSec: 30 });
+    assert.equal(b.e.restore(raw), false, JSON.stringify(raw));
+    assert.equal(b.e.fresh, true);
+    assert.equal(b.e.players[0].main, 30_000);
+  }
+});
