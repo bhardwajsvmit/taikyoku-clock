@@ -318,6 +318,48 @@ function resetGame(): void {
   render();
 }
 
+// ---------- saved game (survives a reload, or iOS closing the app in the background) ----------
+interface SavedGame { v: 1; cfg: Config; players: [Player, Player]; active: Side | -1; undo: Snapshot[] }
+const GAME_KEY = "tk.game";
+let savedAt = 0;
+let savedActive: Side | -1 = -1;
+
+/** Called on every render. While a clock runs it writes once a second and on each change of turn, unless forced. */
+function saveGame(force = false): void {
+  const now = Date.now();
+  if (!force && running && active === savedActive && Math.abs(now - savedAt) < 1000) return;
+  savedAt = now;
+  savedActive = active;
+  const game: SavedGame | null = active === -1 ? null : { v: 1, cfg, players, active, undo: undoStack };
+  store.set(GAME_KEY, game);
+}
+
+/** Checks a saved player field by field. JSON has no Infinity, so lastSpoken comes back as null. */
+function revivePlayer(i: Side, saved: Player): Player {
+  const fresh = newPlayer(i);
+  const p: Player = { ...fresh, ...saved, lastSpoken: saved.lastSpoken ?? Infinity };
+  for (const k of Object.keys(fresh) as (keyof Player)[]) {
+    if (typeof p[k] !== typeof fresh[k]) throw new Error(`bad saved ${k}`);
+  }
+  return p;
+}
+
+/** Brings back the saved game, paused: time while the page was closed is charged to nobody. */
+function restoreGame(): void {
+  const before = cfg;
+  try {
+    const g = JSON.parse(localStorage.getItem(GAME_KEY) ?? "null") as SavedGame | null;
+    if (!g || g.v !== 1 || (g.active !== 0 && g.active !== 1) || !Array.isArray(g.cfg.stages)) return;
+    cfg = { ...BASE, ...g.cfg };
+    const pair = (ps: [Player, Player]): [Player, Player] => [revivePlayer(0, ps[0]), revivePlayer(1, ps[1])];
+    const restored = pair(g.players);
+    const undos = g.undo.map((s): Snapshot => ({ players: pair(s.players), active: s.active }));
+    [players[0], players[1]] = restored;
+    undoStack.push(...undos);
+    active = g.active;
+  } catch { cfg = before; /* unreadable save: start a new game */ }
+}
+
 // ---------- rendering ----------
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 const halves = [$("p0"), $("p1")] as const;
@@ -410,6 +452,7 @@ function render(): void {
   $("hint").textContent = someoneFlagged ? "Flag fell · reset for a new game"
     : active === -1 ? "Tap your side to start your opponent's clock"
     : running ? "Tap your side after you move" : "Paused";
+  saveGame();
 }
 
 // ---------- sound, speech, haptics, wake lock ----------
@@ -730,7 +773,11 @@ document.addEventListener("keydown", e => {
 document.addEventListener("visibilitychange", () => {
   // The app may have been suspended; catch the running clock up immediately on return.
   if (document.visibilityState === "visible" && running) { tick(); requestWake(); }
+  // iOS can close a backgrounded app without another event, so this is the last safe moment to save.
+  if (document.visibilityState === "hidden") saveLatest();
 });
+window.addEventListener("pagehide", saveLatest);
+function saveLatest(): void { tick(); saveGame(true); }
 
 window.addEventListener("resize", applyLayout);
 $("fLayout").addEventListener("change", () => {
@@ -742,4 +789,5 @@ $("fLayout").addEventListener("change", () => {
 
 applyTheme();
 applyLayout();
+restoreGame();
 render();

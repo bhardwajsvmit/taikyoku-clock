@@ -657,6 +657,48 @@ function resetGame() {
     undoStack.length = 0;
     render();
 }
+const GAME_KEY = "tk.game";
+let savedAt = 0;
+let savedActive = -1;
+/** Called on every render. While a clock runs it writes once a second and on each change of turn, unless forced. */
+function saveGame(force = false) {
+    const now = Date.now();
+    if (!force && running && active === savedActive && Math.abs(now - savedAt) < 1000)
+        return;
+    savedAt = now;
+    savedActive = active;
+    const game = active === -1 ? null : { v: 1, cfg, players, active, undo: undoStack };
+    store.set(GAME_KEY, game);
+}
+/** Checks a saved player field by field. JSON has no Infinity, so lastSpoken comes back as null. */
+function revivePlayer(i, saved) {
+    const fresh = newPlayer(i);
+    const p = { ...fresh, ...saved, lastSpoken: saved.lastSpoken ?? Infinity };
+    for (const k of Object.keys(fresh)) {
+        if (typeof p[k] !== typeof fresh[k])
+            throw new Error(`bad saved ${k}`);
+    }
+    return p;
+}
+/** Brings back the saved game, paused: time while the page was closed is charged to nobody. */
+function restoreGame() {
+    const before = cfg;
+    try {
+        const g = JSON.parse(localStorage.getItem(GAME_KEY) ?? "null");
+        if (!g || g.v !== 1 || (g.active !== 0 && g.active !== 1) || !Array.isArray(g.cfg.stages))
+            return;
+        cfg = { ...BASE, ...g.cfg };
+        const pair = (ps) => [revivePlayer(0, ps[0]), revivePlayer(1, ps[1])];
+        const restored = pair(g.players);
+        const undos = g.undo.map((s) => ({ players: pair(s.players), active: s.active }));
+        [players[0], players[1]] = restored;
+        undoStack.push(...undos);
+        active = g.active;
+    }
+    catch {
+        cfg = before; /* unreadable save: start a new game */
+    }
+}
 // ---------- rendering ----------
 const $ = (id) => document.getElementById(id);
 const halves = [$("p0"), $("p1")];
@@ -756,6 +798,7 @@ function render() {
     $("hint").textContent = someoneFlagged ? "Flag fell · reset for a new game"
         : active === -1 ? "Tap your side to start your opponent's clock"
             : running ? "Tap your side after you move" : "Paused";
+    saveGame();
 }
 // ---------- sound, speech, haptics, wake lock ----------
 let audio = null;
@@ -1138,7 +1181,12 @@ document.addEventListener("visibilitychange", () => {
         tick();
         requestWake();
     }
+    // iOS can close a backgrounded app without another event, so this is the last safe moment to save.
+    if (document.visibilityState === "hidden")
+        saveLatest();
 });
+window.addEventListener("pagehide", saveLatest);
+function saveLatest() { tick(); saveGame(true); }
 window.addEventListener("resize", applyLayout);
 $("fLayout").addEventListener("change", () => {
     const prev = prefs.layout;
@@ -1148,6 +1196,7 @@ $("fLayout").addEventListener("change", () => {
 });
 applyTheme();
 applyLayout();
+restoreGame();
 render();
 
 </script>
