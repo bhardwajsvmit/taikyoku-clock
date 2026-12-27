@@ -1,3 +1,8 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Taikyoku Clock</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -180,7 +185,8 @@ body[data-layout="facing-cols"] .face { max-width: 100cqh; }
 .foot-note { font-size: 13px; color: var(--muted); margin: 10px 4px 0; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 </style>
-
+</head>
+<body>
 <div id="app">
   <button class="half" id="p0" aria-label="Top player clock">
     <span class="face">
@@ -1126,3 +1132,5 @@ applyLayout();
 render();
 
 </script>
+</body>
+</html>
